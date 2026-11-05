@@ -10,5 +10,6 @@ Single self-contained Rust binary (probing powered by
 [trippy-core](https://crates.io/crates/trippy-core)), no root required at
 runtime (`CAP_NET_RAW` via setcap), history in SQLite, UI on localhost.
 
-Status: planning. See [PLAN.md](PLAN.md) for the architecture, decisions and
-roadmap.
+Status: M0 (probe skeleton). `hoptic trace <host>` does continuous mtr-style
+tracing on stdout; see [PLAN.md](PLAN.md) for the architecture, decisions,
+roadmap and known caveats.

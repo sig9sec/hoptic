@@ -165,6 +165,12 @@ Each milestone ends with something runnable and manually verifiable.
 - Makefile target documenting `setcap cap_net_raw+ep` on the binary.
 - Done when: `hoptic trace 1.1.1.1` prints hops and RTTs as a normal user
   after setcap, and fails with a clear message when the capability is missing.
+- Status (2026-11-05): code complete and committed. The missing-capability
+  error path is verified; the setcap'd run still needs one `make setcap-debug`
+  on the author's machine. `hoptic trace` supports icmp/paris (default),
+  tcp classic to a fixed port and udp/paris, cumulative mtr-style stats
+  (loss, last/avg/best/worst, jitter, stdev), multi-address hop marking and a
+  tty live-refresh mode.
 
 ### M1 - engine
 - TOML config load/validate; multi-target tracer supervision; mpsc ingestion.
@@ -211,6 +217,15 @@ Each milestone ends with something runnable and manually verifiable.
 - `trippy-core` is 0.x and documented as unstable. Mitigation: pin the exact
   version in Cargo.lock, wrap every use behind `src/probe.rs` so an upgrade
   touches one file, and follow its releases.
+- `trippy-core` 0.13.0 unprivileged mode does not work on Linux (verified
+  empirically, and still present on upstream master as of 2026-11-05): the
+  icmp path sets `IP_HDRINCL` on a datagram socket, which the kernel rejects
+  with `EOPNOTSUPP`, and the udp path sends probes from plain udp sockets
+  whose ICMP errors are never received (the receive side is a datagram icmp
+  socket that only sees probes sent through itself). Consequence: hoptic
+  requires `CAP_NET_RAW` on Linux, which is the planned privilege model
+  anyway. An unprivileged fallback would need an upstream fix (skip
+  `IP_HDRINCL` for dgram sockets) or a patched fork; worth filing upstream.
 - Router geolocation is approximate by nature; the UI labels it as such and
   keeps the ASN view primary. Sanity check: an RTT below the speed-of-light
   minimum for the claimed distance means the location is wrong, so the map
