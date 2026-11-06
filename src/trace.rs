@@ -3,10 +3,11 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{IsTerminal, Write};
-use std::net::{IpAddr, ToSocketAddrs};
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use crate::probe::{self, ProbeConfig, ProbeProtocol, RoundData};
+use crate::resolve::{self, AddressFamily};
 
 /// Arguments for the `trace` subcommand.
 #[derive(Debug, Clone)]
@@ -21,7 +22,7 @@ pub struct TraceArgs {
 }
 
 pub fn run(args: TraceArgs) -> anyhow::Result<()> {
-    let target = resolve(&args.target)?;
+    let target = resolve::resolve(&args.target, AddressFamily::Auto)?;
     let target_port = args.port.unwrap_or(match args.protocol {
         ProbeProtocol::Icmp => 0,
         ProbeProtocol::Tcp => probe::DEFAULT_TCP_PORT,
@@ -35,6 +36,7 @@ pub fn run(args: TraceArgs) -> anyhow::Result<()> {
         max_ttl: args.max_ttl,
         max_rounds: args.rounds,
         round_duration: args.round_duration,
+        read_timeout: None,
     };
     let mut view = TraceView::new(target, args.protocol, target_port);
     {
@@ -43,24 +45,6 @@ pub fn run(args: TraceArgs) -> anyhow::Result<()> {
     }
     view.finish();
     Ok(())
-}
-
-fn resolve(host: &str) -> anyhow::Result<IpAddr> {
-    let addrs = (host, 0)
-        .to_socket_addrs()
-        .map_err(|e| anyhow::anyhow!("could not resolve host {host}: {e}"))?;
-    prefer_ipv4(addrs.map(|addr| addr.ip()))
-        .ok_or_else(|| anyhow::anyhow!("could not resolve host {host}: no addresses"))
-}
-
-/// Prefer IPv4 when a name has both. A broken IPv6 path should not win just
-/// because it was listed first.
-fn prefer_ipv4(addrs: impl IntoIterator<Item = IpAddr>) -> Option<IpAddr> {
-    let addrs: Vec<IpAddr> = addrs.into_iter().collect();
-    if let Some(ipv4) = addrs.iter().copied().find(IpAddr::is_ipv4) {
-        return Some(ipv4);
-    }
-    addrs.into_iter().next()
 }
 
 /// Cumulative statistics for one ttl across all observed rounds.
@@ -281,43 +265,6 @@ fn mode_label(protocol: ProbeProtocol, port: u16) -> String {
     }
 }
 
-/// Parse a round duration from `5s`, `1500ms`, or a bare millisecond count.
-pub fn parse_round_duration(input: &str) -> Result<Duration, String> {
-    let input = input.trim();
-    if input.is_empty() {
-        return Err("duration is empty; use 1s or 1500ms".to_string());
-    }
-    if let Some(millis) = input.strip_suffix("ms") {
-        let millis = parse_u64(millis, input)?;
-        return positive_millis(millis, input);
-    }
-    if let Some(seconds) = input.strip_suffix('s') {
-        let seconds: f64 = seconds
-            .trim()
-            .parse()
-            .map_err(|_| format!("invalid duration {input}; use 1s or 1500ms"))?;
-        if !seconds.is_finite() || seconds <= 0.0 {
-            return Err(format!("duration must be positive, got {input}"));
-        }
-        return Ok(Duration::from_secs_f64(seconds));
-    }
-    positive_millis(parse_u64(input, input)?, input)
-}
-
-fn parse_u64(value: &str, original: &str) -> Result<u64, String> {
-    value
-        .trim()
-        .parse()
-        .map_err(|_| format!("invalid duration {original}; use 1s or 1500ms"))
-}
-
-fn positive_millis(millis: u64, original: &str) -> Result<Duration, String> {
-    if millis == 0 {
-        return Err(format!("duration must be positive, got {original}"));
-    }
-    Ok(Duration::from_millis(millis))
-}
-
 fn fmt_ms(value: Option<Duration>) -> String {
     match value {
         Some(value) => format!("{:.1}ms", value.as_secs_f64() * 1000.0),
@@ -349,6 +296,7 @@ mod tests {
             addr,
             rtt,
             destination: false,
+            reply: None,
         }
     }
 
@@ -358,6 +306,7 @@ mod tests {
             addr: Some(addr),
             rtt: Some(rtt),
             destination: true,
+            reply: None,
         }
     }
 
@@ -509,39 +458,9 @@ mod tests {
     }
 
     #[test]
-    fn prefer_ipv4_when_both_families_are_present() {
-        use std::net::Ipv6Addr;
-        let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
-        let v4 = addr([1, 1, 1, 1]);
-        assert_eq!(prefer_ipv4([v6, v4]), Some(v4));
-        assert_eq!(prefer_ipv4([v6]), Some(v6));
-        assert_eq!(prefer_ipv4([]), None);
-    }
-
-    #[test]
     fn mode_label_uses_the_configured_port() {
         assert_eq!(mode_label(ProbeProtocol::Icmp, 0), "icmp/paris");
         assert_eq!(mode_label(ProbeProtocol::Tcp, 80), "tcp:80");
         assert_eq!(mode_label(ProbeProtocol::Udp, 33434), "udp/paris:33434");
-    }
-
-    #[test]
-    fn parse_round_duration_accepts_seconds_and_millis() {
-        assert_eq!(parse_round_duration("1s").unwrap(), Duration::from_secs(1));
-        assert_eq!(
-            parse_round_duration("1.5s").unwrap(),
-            Duration::from_millis(1500)
-        );
-        assert_eq!(
-            parse_round_duration("1500ms").unwrap(),
-            Duration::from_millis(1500)
-        );
-        assert_eq!(
-            parse_round_duration("250").unwrap(),
-            Duration::from_millis(250)
-        );
-        assert!(parse_round_duration("0s").is_err());
-        assert!(parse_round_duration("0ms").is_err());
-        assert!(parse_round_duration("nope").is_err());
     }
 }

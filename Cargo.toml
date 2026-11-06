@@ -8,7 +8,20 @@ description = "Linux network path monitor and visualizer"
 
 [dependencies]
 anyhow = "1.0.104"
+base64 = "0.23.1"
 clap = { version = "4.6.7", features = ["derive"] }
+dns-lookup = "4.0.2"
+flate2 = "1.1.10"
+maxminddb = "0.32.0"
+rusqlite = { version = "0.41.1", features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }
+sha2 = "0.11.1"
+signal-hook = "0.4.6"
+tar = "0.4.46"
 thiserror = "2.0.21"
+toml = "1.2.0"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 trippy-core = "=0.13.0"
 trippy-privilege = "=0.13.0"
+ureq = { version = "3.5.1", features = ["platform-verifier"] }

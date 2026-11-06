@@ -1,0 +1,38 @@
+# hoptic config. Copy to config.toml and edit.
+# config.toml is gitignored because it holds the MaxMind license key.
+
+# Where the SQLite database and GeoLite2 files live.
+# Default: $XDG_DATA_HOME/hoptic or ~/.local/share/hoptic
+# data_dir = "~/.local/share/hoptic"
+
+# How long to keep raw rounds. Hourly aggregates are kept. Minimum 1h.
+# retention = "7d"
+
+# MaxMind account id and license key. Both are required to download GeoLite2.
+# Without this section, hoptic still records paths and reverse DNS.
+# [geo]
+# account_id = "YOUR_ACCOUNT_ID"
+# license_key = "YOUR_LICENSE_KEY"
+
+# Defaults for every target. A target can override any of these.
+[probe]
+round_duration = "30s"
+# protocol = "icmp"   # icmp, tcp, or udp
+# family = "auto"     # auto, ipv4, or ipv6
+# first_ttl = 1
+# max_ttl = 30
+
+[[targets]]
+host = "1.1.1.1"
+
+[[targets]]
+host = "8.8.8.8"
+
+[[targets]]
+host = "9.9.9.9"
+
+# [[targets]]
+# host = "example.com"
+# protocol = "tcp"
+# port = 443
+# round_duration = "60s"

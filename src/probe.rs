@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
+use std::str::FromStr;
 use std::time::Duration;
 
 use trippy_core::{
@@ -21,11 +22,36 @@ pub const DEFAULT_TCP_PORT: u16 = 443;
 pub const DEFAULT_UDP_PORT: u16 = 33434;
 
 /// The protocol used to send probes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProbeProtocol {
     Icmp,
     Tcp,
     Udp,
+}
+
+impl ProbeProtocol {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Icmp => "icmp",
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+        }
+    }
+}
+
+impl FromStr for ProbeProtocol {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "icmp" => Ok(Self::Icmp),
+            "tcp" => Ok(Self::Tcp),
+            "udp" => Ok(Self::Udp),
+            _ => Err(format!(
+                "unknown protocol {value}; expected icmp, tcp, or udp"
+            )),
+        }
+    }
 }
 
 /// Configuration for a single continuous trace.
@@ -42,6 +68,20 @@ pub struct ProbeConfig {
     /// How long each round waits for replies. trippy's own default is 1s,
     /// which is shorter than a slow ICMP echo on some paths.
     pub round_duration: Duration,
+    /// How long a socket read waits. `None` keeps trippy's default.
+    pub read_timeout: Option<Duration>,
+}
+
+/// Raise `CAP_NET_RAW` to the effective set, if the binary has it permitted.
+///
+/// The capability is held for the process lifetime. Nothing in hoptic calls
+/// `drop_privileges`.
+pub fn ensure_privileges() -> Result<(), ProbeError> {
+    let privilege = trippy_privilege::Privilege::acquire_privileges()?;
+    if !privilege.has_privileges() {
+        return Err(ProbeError::MissingPrivilege);
+    }
+    Ok(())
 }
 
 /// An error starting or running a probe.
@@ -68,6 +108,29 @@ pub struct HopSample {
     pub rtt: Option<Duration>,
     /// This reply is the destination, not an intermediate router.
     pub destination: bool,
+    /// How this hop answered. `None` for a timeout or a send failure.
+    pub reply: Option<ReplyKind>,
+}
+
+/// How a hop answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplyKind {
+    TimeExceeded,
+    EchoReply,
+    Unreachable,
+    /// A direct TCP or UDP answer, not an ICMP error from a router.
+    Transport,
+}
+
+impl ReplyKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TimeExceeded => "time_exceeded",
+            Self::EchoReply => "echo",
+            Self::Unreachable => "unreachable",
+            Self::Transport => "transport",
+        }
+    }
 }
 
 /// The outcome of one complete trace round, independent of trippy types.
@@ -95,10 +158,7 @@ pub fn run<F>(config: &ProbeConfig, on_round: F) -> Result<(), ProbeError>
 where
     F: Fn(&RoundData),
 {
-    let privilege = trippy_privilege::Privilege::acquire_privileges()?;
-    if !privilege.has_privileges() {
-        return Err(ProbeError::MissingPrivilege);
-    }
+    ensure_privileges()?;
 
     let mut builder = Builder::new(config.target)
         .first_ttl(config.first_ttl)
@@ -106,6 +166,9 @@ where
         .max_rounds(config.max_rounds)
         .min_round_duration(config.round_duration)
         .max_round_duration(config.round_duration);
+    if let Some(read_timeout) = config.read_timeout {
+        builder = builder.read_timeout(read_timeout);
+    }
 
     // Strategy notes:
     // - paris keeps the flow id constant so ECMP hashing does not scatter
@@ -129,16 +192,6 @@ where
         .build()?
         .run_with(|round| on_round(&to_round_data(round, config.target)))?;
     Ok(())
-}
-
-/// How the destination answered, or how a router reported the probe.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReplyKind {
-    TimeExceeded,
-    EchoReply,
-    Unreachable,
-    /// A direct TCP or UDP answer, not an ICMP error from a router.
-    Transport,
 }
 
 fn reply_kind(icmp: trippy_core::IcmpPacketType) -> ReplyKind {
@@ -175,13 +228,17 @@ fn ends_path(kind: ReplyKind, host: IpAddr, target: IpAddr) -> bool {
 /// Hops past the first destination reply are dropped. A TCP SYN with a TTL
 /// above the target still gets an answer from the target, and those extra
 /// replies are not extra routers.
+///
+/// A ttl inside the probed range that trippy did not report is filled in as
+/// a timeout. The stored path has to keep that unknown, not skip it.
 fn to_round_data(round: &Round<'_>, target: IpAddr) -> RoundData {
     let mut hops: BTreeMap<u8, (u8, HopSample)> = BTreeMap::new();
     for status in round.probes {
         let (rank, sample) = match status {
             ProbeStatus::Complete(probe) => {
                 let rtt = probe.received.duration_since(probe.sent).ok();
-                let destination = ends_path(reply_kind(probe.icmp_packet_type), probe.host, target);
+                let kind = reply_kind(probe.icmp_packet_type);
+                let destination = ends_path(kind, probe.host, target);
                 (
                     2,
                     HopSample {
@@ -189,6 +246,7 @@ fn to_round_data(round: &Round<'_>, target: IpAddr) -> RoundData {
                         addr: Some(probe.host),
                         rtt,
                         destination,
+                        reply: Some(kind),
                     },
                 )
             }
@@ -199,6 +257,7 @@ fn to_round_data(round: &Round<'_>, target: IpAddr) -> RoundData {
                     addr: None,
                     rtt: None,
                     destination: false,
+                    reply: None,
                 },
             ),
             ProbeStatus::Failed(probe) => (
@@ -208,6 +267,7 @@ fn to_round_data(round: &Round<'_>, target: IpAddr) -> RoundData {
                     addr: None,
                     rtt: None,
                     destination: false,
+                    reply: None,
                 },
             ),
             ProbeStatus::NotSent | ProbeStatus::Skipped => continue,
@@ -227,14 +287,44 @@ fn to_round_data(round: &Round<'_>, target: IpAddr) -> RoundData {
     if let Some(destination_ttl) = destination_ttl {
         hops.retain(|ttl, _| *ttl <= destination_ttl);
     }
+    let mut hops: Vec<HopSample> = hops.into_values().map(|(_, sample)| sample).collect();
+    fill_gaps(&mut hops);
     RoundData {
         target_found: destination_ttl.is_some(),
         reason: match round.reason {
             CompletionReason::TargetFound => RoundReason::TargetFound,
             CompletionReason::RoundTimeLimitExceeded => RoundReason::TimeLimitExceeded,
         },
-        hops: hops.into_values().map(|(_, sample)| sample).collect(),
+        hops,
     }
+}
+
+/// Insert a timeout sample for every ttl between two reported hops.
+fn fill_gaps(hops: &mut Vec<HopSample>) {
+    if hops.len() < 2 {
+        return;
+    }
+    let mut filled = Vec::with_capacity(hops.len());
+    for pair in hops.windows(2) {
+        let current = &pair[0];
+        let next = &pair[1];
+        filled.push(current.clone());
+        let mut ttl = current.ttl.saturating_add(1);
+        while ttl < next.ttl {
+            filled.push(HopSample {
+                ttl,
+                addr: None,
+                rtt: None,
+                destination: false,
+                reply: None,
+            });
+            ttl = ttl.saturating_add(1);
+        }
+    }
+    if let Some(last) = hops.last() {
+        filled.push(last.clone());
+    }
+    *hops = filled;
 }
 
 #[cfg(test)]
@@ -300,6 +390,29 @@ mod tests {
         assert!(!data.hops[0].destination);
         assert_eq!(data.hops[1].addr, Some(TARGET));
         assert!(data.hops[1].destination);
+        assert_eq!(data.hops[1].reply, Some(ReplyKind::Transport));
+    }
+
+    #[test]
+    fn round_data_fills_a_missing_ttl_with_a_timeout() {
+        let probes = [awaited(1), complete(3, TARGET, Duration::from_millis(10))];
+        let round = Round::new(&probes, TimeToLive(3), CompletionReason::TargetFound);
+        let data = to_round_data(&round, TARGET);
+
+        assert_eq!(data.hops.len(), 3);
+        assert_eq!(data.hops[1].ttl, 2);
+        assert_eq!(data.hops[1].addr, None);
+        assert_eq!(data.hops[1].reply, None);
+        assert!(!data.hops[1].destination);
+    }
+
+    #[test]
+    fn protocol_parses_the_config_names() {
+        assert_eq!("icmp".parse(), Ok(ProbeProtocol::Icmp));
+        assert_eq!("tcp".parse(), Ok(ProbeProtocol::Tcp));
+        assert_eq!("udp".parse(), Ok(ProbeProtocol::Udp));
+        assert!("ICMP".parse::<ProbeProtocol>().is_err());
+        assert!("foo".parse::<ProbeProtocol>().is_err());
     }
 
     #[test]

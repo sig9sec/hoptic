@@ -1,7 +1,19 @@
+mod config;
+mod duration;
+mod enrich;
+mod geo;
 mod probe;
+mod resolve;
+mod serve;
+mod store;
 mod trace;
 
+use std::path::PathBuf;
+use std::str::FromStr;
+
+use anyhow::Context;
 use clap::{Parser, Subcommand};
+
 use probe::ProbeProtocol;
 use trace::TraceArgs;
 
@@ -20,8 +32,13 @@ enum Command {
         /// Host to trace, as an IP address or a hostname
         target: String,
         /// Probe protocol
-        #[arg(short = 'P', long, value_enum, default_value_t = ProbeProtocol::Icmp)]
-        protocol: ProbeProtocol,
+        #[arg(
+            short = 'P',
+            long,
+            default_value = "icmp",
+            value_parser = ["icmp", "tcp", "udp"]
+        )]
+        protocol: String,
         /// Destination port (tcp and udp only)
         #[arg(short, long)]
         port: Option<u16>,
@@ -35,13 +52,21 @@ enum Command {
         #[arg(long, default_value_t = 30)]
         max_ttl: u8,
         /// How long each round waits for replies
-        #[arg(long, value_parser = trace::parse_round_duration, default_value = "1s")]
+        #[arg(long, value_parser = duration::parse, default_value = "1s")]
         round_duration: std::time::Duration,
     },
-    /// Run the daemon with the web UI (not implemented yet)
-    Serve,
-    /// Download or update the MaxMind databases (not implemented yet)
-    UpdateGeo,
+    /// Probe configured targets and store rounds
+    Serve {
+        /// Path to the TOML config
+        #[arg(short, long, default_value = "config.toml")]
+        config: PathBuf,
+    },
+    /// Download or refresh the MaxMind GeoLite2 databases
+    UpdateGeo {
+        /// Path to the TOML config
+        #[arg(short, long, default_value = "config.toml")]
+        config: PathBuf,
+    },
 }
 
 fn main() -> anyhow::Result<()> {
@@ -54,16 +79,37 @@ fn main() -> anyhow::Result<()> {
             first_ttl,
             max_ttl,
             round_duration,
-        } => trace::run(TraceArgs {
-            target,
-            protocol,
-            port,
-            rounds,
-            first_ttl,
-            max_ttl,
-            round_duration,
-        }),
-        Command::Serve => anyhow::bail!("`serve` is not implemented yet (planned for M1)"),
-        Command::UpdateGeo => anyhow::bail!("`update-geo` is not implemented yet (planned for M1)"),
+        } => {
+            let protocol = ProbeProtocol::from_str(&protocol)
+                .map_err(|err| anyhow::anyhow!(err))
+                .context("probe protocol")?;
+            trace::run(TraceArgs {
+                target,
+                protocol,
+                port,
+                rounds,
+                first_ttl,
+                max_ttl,
+                round_duration,
+            })
+        }
+        Command::Serve { config } => {
+            init_tracing();
+            serve::run(&config)
+        }
+        Command::UpdateGeo { config } => {
+            init_tracing();
+            let loaded = crate::config::load(&config)?;
+            crate::geo::ensure_current(&loaded)
+        }
     }
+}
+
+fn init_tracing() {
+    use tracing_subscriber::EnvFilter;
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("hoptic=info")),
+        )
+        .init();
 }

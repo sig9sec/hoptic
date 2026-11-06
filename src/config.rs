@@ -1,0 +1,472 @@
+//! TOML config. The file is the source of truth; the database only mirrors
+//! target identity so rounds can reference it.
+
+use std::fs;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::time::Duration;
+
+use anyhow::{Context, anyhow};
+use serde::Deserialize;
+
+use crate::duration;
+use crate::probe::{self, ProbeProtocol};
+use crate::resolve::AddressFamily;
+
+const DEFAULT_ROUND: Duration = Duration::from_secs(30);
+const DEFAULT_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const MIN_RETENTION: Duration = Duration::from_secs(60 * 60);
+
+/// Loaded config. The license key is redacted in `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Config {
+    pub data_dir: PathBuf,
+    pub retention: Duration,
+    pub geo: Option<GeoCredentials>,
+    pub targets: Vec<TargetConfig>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct GeoCredentials {
+    pub account_id: String,
+    pub license_key: String,
+}
+
+impl std::fmt::Debug for GeoCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GeoCredentials")
+            .field("account_id", &self.account_id)
+            .field("license_key", &"<redacted>")
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("data_dir", &self.data_dir)
+            .field("retention", &self.retention)
+            .field("geo", &self.geo)
+            .field("targets", &self.targets)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetConfig {
+    pub host: String,
+    pub protocol: ProbeProtocol,
+    pub port: u16,
+    pub family: AddressFamily,
+    pub first_ttl: u8,
+    pub max_ttl: u8,
+    pub round_duration: Duration,
+    pub read_timeout: Option<Duration>,
+}
+
+impl Config {
+    pub fn db_path(&self) -> PathBuf {
+        self.data_dir.join("hoptic.db")
+    }
+
+    pub fn city_db(&self) -> PathBuf {
+        self.data_dir.join("GeoLite2-City.mmdb")
+    }
+
+    pub fn asn_db(&self) -> PathBuf {
+        self.data_dir.join("GeoLite2-ASN.mmdb")
+    }
+}
+
+impl TargetConfig {
+    /// Identity of the tracer thread. A change to any field restarts it.
+    pub fn key(&self) -> TargetKey {
+        TargetKey {
+            host: self.host.clone(),
+            protocol: self.protocol,
+            port: self.port,
+            family: self.family,
+            first_ttl: self.first_ttl,
+            max_ttl: self.max_ttl,
+            round_duration: self.round_duration,
+            read_timeout: self.read_timeout,
+        }
+    }
+}
+
+/// What makes two targets the same probe, including settings that are not
+/// part of the database identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetKey {
+    pub host: String,
+    pub protocol: ProbeProtocol,
+    pub port: u16,
+    pub family: AddressFamily,
+    pub first_ttl: u8,
+    pub max_ttl: u8,
+    pub round_duration: Duration,
+    pub read_timeout: Option<Duration>,
+}
+
+impl TargetKey {
+    /// Database identity. Two keys with the same identity must not probe at once.
+    pub fn identity(&self) -> (String, ProbeProtocol, u16) {
+        (self.host.to_ascii_lowercase(), self.protocol, self.port)
+    }
+}
+
+pub fn load(path: &Path) -> anyhow::Result<Config> {
+    let text = fs::read_to_string(path)
+        .with_context(|| format!("could not read config {}", path.display()))?;
+    parse(&text).with_context(|| format!("invalid config {}", path.display()))
+}
+
+pub fn parse(text: &str) -> anyhow::Result<Config> {
+    let file: FileConfig = toml::from_str(text).context("could not parse TOML")?;
+    let probe = file.probe.unwrap_or_default();
+    let defaults = ProbeDefaults {
+        protocol: parse_protocol(probe.protocol.as_deref(), "probe.protocol")?,
+        family: parse_family(probe.family.as_deref(), "probe.family")?,
+        first_ttl: probe.first_ttl.unwrap_or(1),
+        max_ttl: probe.max_ttl.unwrap_or(30),
+        round_duration: match probe.round_duration.as_deref() {
+            Some(raw) => parse_duration(raw, "probe.round_duration")?,
+            None => DEFAULT_ROUND,
+        },
+        read_timeout: match probe.read_timeout.as_deref() {
+            Some(raw) => Some(parse_duration(raw, "probe.read_timeout")?),
+            None => None,
+        },
+    };
+    if file.targets.is_empty() {
+        anyhow::bail!("config has no [[targets]] entries");
+    }
+    let mut targets = Vec::with_capacity(file.targets.len());
+    for (index, target) in file.targets.into_iter().enumerate() {
+        targets.push(build_target(index, target, &defaults)?);
+    }
+    check_duplicates(&targets)?;
+    let retention = match file.retention.as_deref() {
+        Some(raw) => parse_duration(raw, "retention")?,
+        None => DEFAULT_RETENTION,
+    };
+    if retention < MIN_RETENTION {
+        anyhow::bail!(
+            "retention must be at least 1h, got {}s",
+            retention.as_secs()
+        );
+    }
+    Ok(Config {
+        data_dir: match file.data_dir.as_deref() {
+            Some(raw) => expand_path(raw),
+            None => default_data_dir(),
+        },
+        retention,
+        geo: match file.geo {
+            Some(geo) => Some(build_geo(geo)?),
+            None => None,
+        },
+        targets,
+    })
+}
+
+fn build_geo(geo: FileGeo) -> anyhow::Result<GeoCredentials> {
+    let account_id = require_nonempty(geo.account_id.trim(), "geo.account_id")?;
+    let license_key = require_nonempty(geo.license_key.trim(), "geo.license_key")?;
+    Ok(GeoCredentials {
+        account_id,
+        license_key,
+    })
+}
+
+fn require_nonempty(value: &str, field: &str) -> anyhow::Result<String> {
+    if value.is_empty() {
+        anyhow::bail!("{field} is empty");
+    }
+    Ok(value.to_string())
+}
+
+fn build_target(
+    index: usize,
+    target: FileTarget,
+    defaults: &ProbeDefaults,
+) -> anyhow::Result<TargetConfig> {
+    let where_ = format!("targets[{index}]");
+    let host = target.host.trim().to_string();
+    if host.is_empty() {
+        anyhow::bail!("{where_}.host is empty");
+    }
+    let protocol = match target.protocol.as_deref() {
+        Some(raw) => parse_protocol(Some(raw), &format!("{where_}.protocol"))?,
+        None => defaults.protocol,
+    };
+    let port = match (protocol, target.port) {
+        (ProbeProtocol::Icmp, Some(_)) => {
+            anyhow::bail!("{where_}: icmp has no destination port")
+        }
+        (_, Some(port)) => port,
+        (ProbeProtocol::Icmp, None) => 0,
+        (ProbeProtocol::Tcp, None) => probe::DEFAULT_TCP_PORT,
+        (ProbeProtocol::Udp, None) => probe::DEFAULT_UDP_PORT,
+    };
+    let family = match target.family.as_deref() {
+        Some(raw) => parse_family(Some(raw), &format!("{where_}.family"))?,
+        None => defaults.family,
+    };
+    let first_ttl = target.first_ttl.unwrap_or(defaults.first_ttl);
+    let max_ttl = target.max_ttl.unwrap_or(defaults.max_ttl);
+    if first_ttl < 1 {
+        anyhow::bail!("{where_}: first_ttl must be at least 1");
+    }
+    if max_ttl < first_ttl {
+        anyhow::bail!("{where_}: max_ttl {max_ttl} is below first_ttl {first_ttl}");
+    }
+    if let Ok(addr) = host.parse::<IpAddr>() {
+        let matches = matches!(
+            (family, addr),
+            (AddressFamily::Auto, _)
+                | (AddressFamily::V4, IpAddr::V4(_))
+                | (AddressFamily::V6, IpAddr::V6(_))
+        );
+        if !matches {
+            anyhow::bail!("{where_}: host {host} does not match family {family}");
+        }
+    }
+    let round_duration = match target.round_duration.as_deref() {
+        Some(raw) => parse_duration(raw, &format!("{where_}.round_duration"))?,
+        None => defaults.round_duration,
+    };
+    let read_timeout = match target.read_timeout.as_deref() {
+        Some(raw) => Some(parse_duration(raw, &format!("{where_}.read_timeout"))?),
+        None => defaults.read_timeout,
+    };
+    Ok(TargetConfig {
+        host,
+        protocol,
+        port,
+        family,
+        first_ttl,
+        max_ttl,
+        round_duration,
+        read_timeout,
+    })
+}
+
+fn check_duplicates(targets: &[TargetConfig]) -> anyhow::Result<()> {
+    for (index, target) in targets.iter().enumerate() {
+        let identity = target.key().identity();
+        if targets[..index]
+            .iter()
+            .any(|earlier| earlier.key().identity() == identity)
+        {
+            anyhow::bail!(
+                "duplicate target {} {} port {}",
+                target.host,
+                target.protocol.as_str(),
+                target.port
+            );
+        }
+    }
+    Ok(())
+}
+
+fn parse_protocol(raw: Option<&str>, field: &str) -> anyhow::Result<ProbeProtocol> {
+    match raw {
+        None => Ok(ProbeProtocol::Icmp),
+        Some(raw) => ProbeProtocol::from_str(raw).map_err(|err| anyhow!("{field}: {err}")),
+    }
+}
+
+fn parse_family(raw: Option<&str>, field: &str) -> anyhow::Result<AddressFamily> {
+    match raw {
+        None => Ok(AddressFamily::Auto),
+        Some(raw) => AddressFamily::from_str(raw).map_err(|err| anyhow!("{field}: {err}")),
+    }
+}
+
+fn parse_duration(raw: &str, field: &str) -> anyhow::Result<Duration> {
+    duration::parse(raw).map_err(|err| anyhow!("{field}: {err}"))
+}
+
+fn expand_path(raw: &str) -> PathBuf {
+    if raw == "~" || raw.starts_with("~/") {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+        let rest = raw.trim_start_matches('~').trim_start_matches('/');
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(raw)
+}
+
+fn default_data_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("hoptic");
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join(".local/share/hoptic")
+}
+
+struct ProbeDefaults {
+    protocol: ProbeProtocol,
+    family: AddressFamily,
+    first_ttl: u8,
+    max_ttl: u8,
+    round_duration: Duration,
+    read_timeout: Option<Duration>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileConfig {
+    data_dir: Option<String>,
+    retention: Option<String>,
+    geo: Option<FileGeo>,
+    probe: Option<FileProbe>,
+    #[serde(default)]
+    targets: Vec<FileTarget>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileGeo {
+    account_id: String,
+    license_key: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileProbe {
+    protocol: Option<String>,
+    family: Option<String>,
+    first_ttl: Option<u8>,
+    max_ttl: Option<u8>,
+    round_duration: Option<String>,
+    read_timeout: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileTarget {
+    host: String,
+    protocol: Option<String>,
+    port: Option<u16>,
+    family: Option<String>,
+    first_ttl: Option<u8>,
+    max_ttl: Option<u8>,
+    round_duration: Option<String>,
+    read_timeout: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn example_config_parses() {
+        let config = parse(include_str!("../config.toml.example")).unwrap();
+        assert_eq!(config.targets.len(), 3);
+        assert!(config.geo.is_none());
+        assert_eq!(config.targets[0].host, "1.1.1.1");
+        assert_eq!(config.targets[0].protocol, ProbeProtocol::Icmp);
+        assert_eq!(config.targets[0].round_duration, Duration::from_secs(30));
+        assert_eq!(config.retention, DEFAULT_RETENTION);
+    }
+
+    #[test]
+    fn target_overrides_and_tcp_port_default() {
+        let config = parse(
+            r#"
+            [[targets]]
+            host = "example.com"
+            protocol = "tcp"
+            round_duration = "60s"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.targets[0].protocol, ProbeProtocol::Tcp);
+        assert_eq!(config.targets[0].port, 443);
+        assert_eq!(config.targets[0].round_duration, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn rejects_empty_targets_duplicates_and_short_retention() {
+        assert!(parse("").is_err());
+        assert!(
+            parse(
+                r#"
+            retention = "30m"
+            [[targets]]
+            host = "1.1.1.1"
+            "#
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                r#"
+            [[targets]]
+            host = "1.1.1.1"
+            [[targets]]
+            host = "1.1.1.1"
+            "#
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                r#"
+            [[targets]]
+            host = "1.1.1.1"
+            port = 80
+            "#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn geo_requires_both_credentials_and_debug_redacts_the_key() {
+        let err = parse(
+            r#"
+            [geo]
+            account_id = "123"
+            license_key = ""
+            [[targets]]
+            host = "1.1.1.1"
+            "#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("license_key"), "{err}");
+
+        let config = parse(
+            r#"
+            [geo]
+            account_id = "123"
+            license_key = "secret-key"
+            [[targets]]
+            host = "1.1.1.1"
+            "#,
+        )
+        .unwrap();
+        let rendered = format!("{config:?}");
+        assert!(!rendered.contains("secret-key"), "{rendered}");
+        assert!(rendered.contains("<redacted>"));
+    }
+
+    #[test]
+    fn expands_a_home_relative_data_dir() {
+        let config = parse(
+            r#"
+            data_dir = "~/hoptic-data"
+            [[targets]]
+            host = "1.1.1.1"
+            "#,
+        )
+        .unwrap();
+        let home = std::env::var("HOME").unwrap();
+        assert_eq!(config.data_dir, PathBuf::from(home).join("hoptic-data"));
+    }
+}
