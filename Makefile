@@ -15,10 +15,10 @@ release:
 # Must be re-run after every rebuild: a rebuild writes a new file and the
 # capability does not carry over.
 setcap: release
-	sudo setcap cap_net_raw+ep $(BIN)
+	sudo setcap cap_net_raw+p $(BIN)
 
 setcap-debug: build
-	sudo setcap cap_net_raw+ep $(DEBUG_BIN)
+	sudo setcap cap_net_raw+p $(DEBUG_BIN)
 
 check: fmt clippy test
 

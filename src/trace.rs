@@ -46,13 +46,21 @@ pub fn run(args: TraceArgs) -> anyhow::Result<()> {
 }
 
 fn resolve(host: &str) -> anyhow::Result<IpAddr> {
-    let mut addrs = (host, 0)
+    let addrs = (host, 0)
         .to_socket_addrs()
         .map_err(|e| anyhow::anyhow!("could not resolve host {host}: {e}"))?;
-    addrs
-        .next()
-        .map(|addr| addr.ip())
+    prefer_ipv4(addrs.map(|addr| addr.ip()))
         .ok_or_else(|| anyhow::anyhow!("could not resolve host {host}: no addresses"))
+}
+
+/// Prefer IPv4 when a name has both. A broken IPv6 path should not win just
+/// because it was listed first.
+fn prefer_ipv4(addrs: impl IntoIterator<Item = IpAddr>) -> Option<IpAddr> {
+    let addrs: Vec<IpAddr> = addrs.into_iter().collect();
+    if let Some(ipv4) = addrs.iter().copied().find(IpAddr::is_ipv4) {
+        return Some(ipv4);
+    }
+    addrs.into_iter().next()
 }
 
 /// Cumulative statistics for one ttl across all observed rounds.
@@ -140,6 +148,19 @@ impl TraceView {
         self.rounds += 1;
         self.last_round_target_found = round.target_found;
         self.last_round_reason = round.reason;
+        // A ttl inside this round's probed range that the round does not
+        // mention was not a sample. Count it as a timeout, or the old row
+        // keeps looking healthy forever.
+        if let (Some(low), Some(high)) = (
+            round.hops.first().map(|hop| hop.ttl),
+            round.hops.last().map(|hop| hop.ttl),
+        ) {
+            for ttl in low..=high {
+                if !round.hops.iter().any(|hop| hop.ttl == ttl) {
+                    self.hops.entry(ttl).or_default().sent += 1;
+                }
+            }
+        }
         for hop in &round.hops {
             let agg = self.hops.entry(hop.ttl).or_default();
             agg.sent += 1;
@@ -449,6 +470,52 @@ mod tests {
         assert!(view.hops.contains_key(&1));
         assert!(view.hops.contains_key(&2));
         assert!(!view.hops.contains_key(&3));
+    }
+
+    #[test]
+    fn missing_ttl_inside_the_probed_range_counts_as_a_timeout() {
+        let mut view = TraceView::new(addr([9, 9, 9, 9]), ProbeProtocol::Icmp, 0);
+        view.is_tty = false;
+        view.on_round(&RoundData {
+            target_found: false,
+            reason: probe::RoundReason::TimeLimitExceeded,
+            hops: vec![
+                hop(
+                    1,
+                    Some(addr([192, 168, 0, 1])),
+                    Some(Duration::from_millis(1)),
+                ),
+                hop(3, Some(addr([9, 9, 9, 9])), Some(Duration::from_millis(10))),
+            ],
+        });
+        let gap = &view.hops[&2];
+        assert_eq!((gap.sent, gap.recv), (1, 0));
+
+        view.on_round(&RoundData {
+            target_found: false,
+            reason: probe::RoundReason::TimeLimitExceeded,
+            hops: vec![
+                hop(
+                    1,
+                    Some(addr([192, 168, 0, 1])),
+                    Some(Duration::from_millis(1)),
+                ),
+                hop(2, Some(addr([10, 0, 0, 1])), Some(Duration::from_millis(4))),
+                hop(3, Some(addr([9, 9, 9, 9])), Some(Duration::from_millis(10))),
+            ],
+        });
+        let gap = &view.hops[&2];
+        assert_eq!((gap.sent, gap.recv), (2, 1));
+    }
+
+    #[test]
+    fn prefer_ipv4_when_both_families_are_present() {
+        use std::net::Ipv6Addr;
+        let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        let v4 = addr([1, 1, 1, 1]);
+        assert_eq!(prefer_ipv4([v6, v4]), Some(v4));
+        assert_eq!(prefer_ipv4([v6]), Some(v6));
+        assert_eq!(prefer_ipv4([]), None);
     }
 
     #[test]

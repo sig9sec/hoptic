@@ -48,7 +48,7 @@ pub struct ProbeConfig {
 #[derive(Debug, thiserror::Error)]
 pub enum ProbeError {
     #[error(
-        "missing CAP_NET_RAW: grant it once with `sudo setcap cap_net_raw+ep <path-to-hoptic>` \
+        "missing CAP_NET_RAW: grant it once with `sudo setcap cap_net_raw+p <path-to-hoptic>` \
          (or run `make setcap`)"
     )]
     MissingPrivilege,
