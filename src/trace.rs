@@ -17,23 +17,26 @@ pub struct TraceArgs {
     pub rounds: Option<usize>,
     pub first_ttl: u8,
     pub max_ttl: u8,
+    pub round_duration: Duration,
 }
 
 pub fn run(args: TraceArgs) -> anyhow::Result<()> {
     let target = resolve(&args.target)?;
+    let target_port = args.port.unwrap_or(match args.protocol {
+        ProbeProtocol::Icmp => 0,
+        ProbeProtocol::Tcp => probe::DEFAULT_TCP_PORT,
+        ProbeProtocol::Udp => probe::DEFAULT_UDP_PORT,
+    });
     let config = ProbeConfig {
         target,
         protocol: args.protocol,
-        target_port: args.port.unwrap_or(match args.protocol {
-            ProbeProtocol::Icmp => 0,
-            ProbeProtocol::Tcp => probe::DEFAULT_TCP_PORT,
-            ProbeProtocol::Udp => probe::DEFAULT_UDP_PORT,
-        }),
+        target_port,
         first_ttl: args.first_ttl,
         max_ttl: args.max_ttl,
         max_rounds: args.rounds,
+        round_duration: args.round_duration,
     };
-    let mut view = TraceView::new(target, args.protocol);
+    let mut view = TraceView::new(target, args.protocol, target_port);
     {
         let view = std::cell::RefCell::new(&mut view);
         probe::run(&config, |round| view.borrow_mut().on_round(round))?;
@@ -109,6 +112,7 @@ impl HopAgg {
 struct TraceView {
     target: IpAddr,
     protocol: ProbeProtocol,
+    port: u16,
     start: Instant,
     rounds: usize,
     hops: BTreeMap<u8, HopAgg>,
@@ -118,10 +122,11 @@ struct TraceView {
 }
 
 impl TraceView {
-    fn new(target: IpAddr, protocol: ProbeProtocol) -> Self {
+    fn new(target: IpAddr, protocol: ProbeProtocol, port: u16) -> Self {
         Self {
             target,
             protocol,
+            port,
             start: Instant::now(),
             rounds: 0,
             hops: BTreeMap::new(),
@@ -152,6 +157,18 @@ impl TraceView {
                 agg.worst = Some(agg.worst.map_or(rtt, |worst| worst.max(rtt)));
             }
         }
+        // A previous round may have probed past the destination before the
+        // target TTL was known. Drop those rows once this round ends at it.
+        if round.target_found
+            && let Some(destination_ttl) = round
+                .hops
+                .iter()
+                .filter(|hop| hop.destination)
+                .map(|hop| hop.ttl)
+                .min()
+        {
+            self.hops.retain(|ttl, _| *ttl <= destination_ttl);
+        }
         self.render();
     }
 
@@ -170,11 +187,7 @@ impl TraceView {
             // Move the cursor home and clear the screen before redrawing.
             let _ = write!(out, "\x1b[H\x1b[2J");
         }
-        let mode = match self.protocol {
-            ProbeProtocol::Icmp => "icmp/paris".to_string(),
-            ProbeProtocol::Tcp => format!("tcp:{}", probe::DEFAULT_TCP_PORT),
-            ProbeProtocol::Udp => format!("udp/paris:{}", probe::DEFAULT_UDP_PORT),
-        };
+        let mode = mode_label(self.protocol, self.port);
         let reached = if self.last_round_target_found {
             "yes".to_string()
         } else {
@@ -239,6 +252,51 @@ impl TraceView {
     }
 }
 
+fn mode_label(protocol: ProbeProtocol, port: u16) -> String {
+    match protocol {
+        ProbeProtocol::Icmp => "icmp/paris".to_string(),
+        ProbeProtocol::Tcp => format!("tcp:{port}"),
+        ProbeProtocol::Udp => format!("udp/paris:{port}"),
+    }
+}
+
+/// Parse a round duration from `5s`, `1500ms`, or a bare millisecond count.
+pub fn parse_round_duration(input: &str) -> Result<Duration, String> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Err("duration is empty; use 1s or 1500ms".to_string());
+    }
+    if let Some(millis) = input.strip_suffix("ms") {
+        let millis = parse_u64(millis, input)?;
+        return positive_millis(millis, input);
+    }
+    if let Some(seconds) = input.strip_suffix('s') {
+        let seconds: f64 = seconds
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid duration {input}; use 1s or 1500ms"))?;
+        if !seconds.is_finite() || seconds <= 0.0 {
+            return Err(format!("duration must be positive, got {input}"));
+        }
+        return Ok(Duration::from_secs_f64(seconds));
+    }
+    positive_millis(parse_u64(input, input)?, input)
+}
+
+fn parse_u64(value: &str, original: &str) -> Result<u64, String> {
+    value
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid duration {original}; use 1s or 1500ms"))
+}
+
+fn positive_millis(millis: u64, original: &str) -> Result<Duration, String> {
+    if millis == 0 {
+        return Err(format!("duration must be positive, got {original}"));
+    }
+    Ok(Duration::from_millis(millis))
+}
+
 fn fmt_ms(value: Option<Duration>) -> String {
     match value {
         Some(value) => format!("{:.1}ms", value.as_secs_f64() * 1000.0),
@@ -265,7 +323,21 @@ mod tests {
     use std::net::Ipv4Addr;
 
     fn hop(ttl: u8, addr: Option<IpAddr>, rtt: Option<Duration>) -> HopSample {
-        HopSample { ttl, addr, rtt }
+        HopSample {
+            ttl,
+            addr,
+            rtt,
+            destination: false,
+        }
+    }
+
+    fn destination(ttl: u8, addr: IpAddr, rtt: Duration) -> HopSample {
+        HopSample {
+            ttl,
+            addr: Some(addr),
+            rtt: Some(rtt),
+            destination: true,
+        }
     }
 
     fn addr(a: [u8; 4]) -> IpAddr {
@@ -306,7 +378,7 @@ mod tests {
 
     #[test]
     fn view_aggregates_across_rounds() {
-        let mut view = TraceView::new(addr([9, 9, 9, 9]), ProbeProtocol::Icmp);
+        let mut view = TraceView::new(addr([9, 9, 9, 9]), ProbeProtocol::Icmp, 0);
         view.is_tty = false;
         view.on_round(&RoundData {
             target_found: false,
@@ -342,5 +414,67 @@ mod tests {
         assert_eq!(hop1.jitter, Some(Duration::from_millis(2)));
         let hop2 = &view.hops[&2];
         assert_eq!(hop2.loss_pct(), 50.0);
+    }
+
+    #[test]
+    fn view_drops_hops_past_the_destination() {
+        let mut view = TraceView::new(addr([9, 9, 9, 9]), ProbeProtocol::Tcp, 80);
+        view.is_tty = false;
+        view.on_round(&RoundData {
+            target_found: false,
+            reason: probe::RoundReason::TimeLimitExceeded,
+            hops: vec![
+                hop(
+                    1,
+                    Some(addr([192, 168, 0, 1])),
+                    Some(Duration::from_millis(1)),
+                ),
+                destination(2, addr([9, 9, 9, 9]), Duration::from_millis(10)),
+                destination(3, addr([9, 9, 9, 9]), Duration::from_millis(11)),
+            ],
+        });
+        view.on_round(&RoundData {
+            target_found: true,
+            reason: probe::RoundReason::TargetFound,
+            hops: vec![
+                hop(
+                    1,
+                    Some(addr([192, 168, 0, 1])),
+                    Some(Duration::from_millis(1)),
+                ),
+                destination(2, addr([9, 9, 9, 9]), Duration::from_millis(10)),
+            ],
+        });
+
+        assert!(view.hops.contains_key(&1));
+        assert!(view.hops.contains_key(&2));
+        assert!(!view.hops.contains_key(&3));
+    }
+
+    #[test]
+    fn mode_label_uses_the_configured_port() {
+        assert_eq!(mode_label(ProbeProtocol::Icmp, 0), "icmp/paris");
+        assert_eq!(mode_label(ProbeProtocol::Tcp, 80), "tcp:80");
+        assert_eq!(mode_label(ProbeProtocol::Udp, 33434), "udp/paris:33434");
+    }
+
+    #[test]
+    fn parse_round_duration_accepts_seconds_and_millis() {
+        assert_eq!(parse_round_duration("1s").unwrap(), Duration::from_secs(1));
+        assert_eq!(
+            parse_round_duration("1.5s").unwrap(),
+            Duration::from_millis(1500)
+        );
+        assert_eq!(
+            parse_round_duration("1500ms").unwrap(),
+            Duration::from_millis(1500)
+        );
+        assert_eq!(
+            parse_round_duration("250").unwrap(),
+            Duration::from_millis(250)
+        );
+        assert!(parse_round_duration("0s").is_err());
+        assert!(parse_round_duration("0ms").is_err());
+        assert!(parse_round_duration("nope").is_err());
     }
 }

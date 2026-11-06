@@ -39,6 +39,9 @@ pub struct ProbeConfig {
     pub max_ttl: u8,
     /// Stop after this many rounds; `None` runs until interrupted.
     pub max_rounds: Option<usize>,
+    /// How long each round waits for replies. trippy's own default is 1s,
+    /// which is shorter than a slow ICMP echo on some paths.
+    pub round_duration: Duration,
 }
 
 /// An error starting or running a probe.
@@ -63,6 +66,8 @@ pub struct HopSample {
     pub addr: Option<IpAddr>,
     /// Round-trip time; `None` when the probe got no reply.
     pub rtt: Option<Duration>,
+    /// This reply is the destination, not an intermediate router.
+    pub destination: bool,
 }
 
 /// The outcome of one complete trace round, independent of trippy types.
@@ -98,7 +103,9 @@ where
     let mut builder = Builder::new(config.target)
         .first_ttl(config.first_ttl)
         .max_ttl(config.max_ttl)
-        .max_rounds(config.max_rounds);
+        .max_rounds(config.max_rounds)
+        .min_round_duration(config.round_duration)
+        .max_round_duration(config.round_duration);
 
     // Strategy notes:
     // - paris keeps the flow id constant so ECMP hashing does not scatter
@@ -124,28 +131,64 @@ where
     Ok(())
 }
 
+/// How the destination answered, or how a router reported the probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplyKind {
+    TimeExceeded,
+    EchoReply,
+    Unreachable,
+    /// A direct TCP or UDP answer, not an ICMP error from a router.
+    Transport,
+}
+
+fn reply_kind(icmp: trippy_core::IcmpPacketType) -> ReplyKind {
+    match icmp {
+        trippy_core::IcmpPacketType::TimeExceeded(_) => ReplyKind::TimeExceeded,
+        trippy_core::IcmpPacketType::EchoReply(_) => ReplyKind::EchoReply,
+        trippy_core::IcmpPacketType::Unreachable(_) => ReplyKind::Unreachable,
+        trippy_core::IcmpPacketType::NotApplicable => ReplyKind::Transport,
+    }
+}
+
+/// A reply ends the path when it is the destination, not a router reporting
+/// that the probe expired.
+///
+/// Echo replies and direct TCP/UDP answers are the destination even when the
+/// source address is not the address we probed (NAT, or another interface).
+/// ICMP time exceeded and unreachable end the path only when they come from
+/// the target address. That is the same split trippy uses internally.
+fn ends_path(kind: ReplyKind, host: IpAddr, target: IpAddr) -> bool {
+    match kind {
+        ReplyKind::EchoReply | ReplyKind::Transport => true,
+        ReplyKind::TimeExceeded | ReplyKind::Unreachable => host == target,
+    }
+}
+
 /// Convert a trippy round into our own round view.
 ///
 /// A round normally holds one probe per ttl. The tcp strategy can re-issue
 /// probes (for example when a local source port is in use), which leaves
 /// several entries for the same ttl; the most informative status wins:
-/// a reply beats a timeout, a timeout beats a send failure.
+/// a reply beats a timeout, a timeout beats a send failure, and a destination
+/// reply beats another reply at the same ttl.
+///
+/// Hops past the first destination reply are dropped. A TCP SYN with a TTL
+/// above the target still gets an answer from the target, and those extra
+/// replies are not extra routers.
 fn to_round_data(round: &Round<'_>, target: IpAddr) -> RoundData {
-    let mut target_found = false;
     let mut hops: BTreeMap<u8, (u8, HopSample)> = BTreeMap::new();
     for status in round.probes {
         let (rank, sample) = match status {
             ProbeStatus::Complete(probe) => {
-                if probe.host == target {
-                    target_found = true;
-                }
                 let rtt = probe.received.duration_since(probe.sent).ok();
+                let destination = ends_path(reply_kind(probe.icmp_packet_type), probe.host, target);
                 (
                     2,
                     HopSample {
                         ttl: probe.ttl.0,
                         addr: Some(probe.host),
                         rtt,
+                        destination,
                     },
                 )
             }
@@ -155,6 +198,7 @@ fn to_round_data(round: &Round<'_>, target: IpAddr) -> RoundData {
                     ttl: probe.ttl.0,
                     addr: None,
                     rtt: None,
+                    destination: false,
                 },
             ),
             ProbeStatus::Failed(probe) => (
@@ -163,17 +207,28 @@ fn to_round_data(round: &Round<'_>, target: IpAddr) -> RoundData {
                     ttl: probe.ttl.0,
                     addr: None,
                     rtt: None,
+                    destination: false,
                 },
             ),
             ProbeStatus::NotSent | ProbeStatus::Skipped => continue,
         };
         let slot = hops.entry(sample.ttl).or_insert((rank, sample.clone()));
-        if rank > slot.0 {
+        let prefer_incoming =
+            rank > slot.0 || (rank == slot.0 && sample.destination && !slot.1.destination);
+        if prefer_incoming {
             *slot = (rank, sample);
         }
     }
+    let destination_ttl = hops
+        .values()
+        .filter(|(_, sample)| sample.destination)
+        .map(|(_, sample)| sample.ttl)
+        .min();
+    if let Some(destination_ttl) = destination_ttl {
+        hops.retain(|ttl, _| *ttl <= destination_ttl);
+    }
     RoundData {
-        target_found,
+        target_found: destination_ttl.is_some(),
         reason: match round.reason {
             CompletionReason::TargetFound => RoundReason::TargetFound,
             CompletionReason::RoundTimeLimitExceeded => RoundReason::TimeLimitExceeded,
@@ -229,29 +284,43 @@ mod tests {
     #[test]
     fn round_data_orders_hops_and_skips_unsent() {
         let probes = [
-            complete(
-                1,
-                IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
-                Duration::from_millis(1),
-            ),
-            awaited(2),
+            awaited(1),
             ProbeStatus::NotSent,
             ProbeStatus::Skipped,
-            complete(3, TARGET, Duration::from_millis(12)),
+            complete(2, TARGET, Duration::from_millis(12)),
         ];
-        let round = Round::new(&probes, TimeToLive(3), CompletionReason::TargetFound);
+        let round = Round::new(&probes, TimeToLive(2), CompletionReason::TargetFound);
         let data = to_round_data(&round, TARGET);
 
         assert!(data.target_found);
         assert_eq!(data.reason, RoundReason::TargetFound);
-        assert_eq!(data.hops.len(), 3);
+        assert_eq!(data.hops.len(), 2);
         assert_eq!(data.hops[0].ttl, 1);
-        assert_eq!(
-            data.hops[0].addr,
-            Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)))
-        );
-        assert_eq!(data.hops[1].addr, None, "timeout hop must have no address");
-        assert_eq!(data.hops[2].addr, Some(TARGET));
+        assert_eq!(data.hops[0].addr, None, "timeout hop must have no address");
+        assert!(!data.hops[0].destination);
+        assert_eq!(data.hops[1].addr, Some(TARGET));
+        assert!(data.hops[1].destination);
+    }
+
+    #[test]
+    fn round_data_cuts_replies_past_the_destination() {
+        // A TCP SYN with TTL above the target still gets an answer from the
+        // target. Those later replies are the same host, not extra routers.
+        // NotApplicable is the type trippy reports for a direct TCP/UDP answer.
+        let elsewhere = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
+        let probes = [
+            awaited(1),
+            complete(2, elsewhere, Duration::from_millis(8)),
+            complete(4, TARGET, Duration::from_millis(20)),
+        ];
+        let round = Round::new(&probes, TimeToLive(4), CompletionReason::TargetFound);
+        let data = to_round_data(&round, TARGET);
+
+        assert!(data.target_found);
+        assert_eq!(data.hops.len(), 2);
+        assert_eq!(data.hops[1].ttl, 2);
+        assert_eq!(data.hops[1].addr, Some(elsewhere));
+        assert!(data.hops[1].destination);
     }
 
     #[test]
@@ -262,6 +331,7 @@ mod tests {
 
         assert_eq!(data.hops.len(), 1);
         assert_eq!(data.hops[0].addr, Some(TARGET));
+        assert!(data.hops[0].destination);
         assert_eq!(data.hops[0].rtt, Some(Duration::from_millis(2)));
     }
 
@@ -277,11 +347,7 @@ mod tests {
 
     #[test]
     fn round_data_reports_time_limit_without_target_reply() {
-        let probes = [complete(
-            1,
-            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-            Duration::from_millis(1),
-        )];
+        let probes = [awaited(1)];
         let round = Round::new(
             &probes,
             TimeToLive(1),
@@ -291,5 +357,17 @@ mod tests {
 
         assert!(!data.target_found);
         assert_eq!(data.reason, RoundReason::TimeLimitExceeded);
+        assert!(!data.hops[0].destination);
+    }
+
+    #[test]
+    fn ends_path_treats_echo_and_transport_as_destination() {
+        let other = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
+        assert!(ends_path(ReplyKind::EchoReply, other, TARGET));
+        assert!(ends_path(ReplyKind::Transport, other, TARGET));
+        assert!(ends_path(ReplyKind::TimeExceeded, TARGET, TARGET));
+        assert!(!ends_path(ReplyKind::TimeExceeded, other, TARGET));
+        assert!(ends_path(ReplyKind::Unreachable, TARGET, TARGET));
+        assert!(!ends_path(ReplyKind::Unreachable, other, TARGET));
     }
 }

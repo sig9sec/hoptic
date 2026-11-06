@@ -34,6 +34,9 @@ enum Command {
         /// Maximum ttl to probe
         #[arg(long, default_value_t = 30)]
         max_ttl: u8,
+        /// How long each round waits for replies
+        #[arg(long, value_parser = trace::parse_round_duration, default_value = "1s")]
+        round_duration: std::time::Duration,
     },
     /// Run the daemon with the web UI (not implemented yet)
     Serve,
@@ -50,6 +53,7 @@ fn main() -> anyhow::Result<()> {
             rounds,
             first_ttl,
             max_ttl,
+            round_duration,
         } => trace::run(TraceArgs {
             target,
             protocol,
@@ -57,6 +61,7 @@ fn main() -> anyhow::Result<()> {
             rounds,
             first_ttl,
             max_ttl,
+            round_duration,
         }),
         Command::Serve => anyhow::bail!("`serve` is not implemented yet (planned for M1)"),
         Command::UpdateGeo => anyhow::bail!("`update-geo` is not implemented yet (planned for M1)"),
