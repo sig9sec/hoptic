@@ -10,6 +10,9 @@ Single self-contained Rust binary (probing powered by
 [trippy-core](https://crates.io/crates/trippy-core)), no root required at
 runtime (`CAP_NET_RAW` via setcap), history in SQLite, UI on localhost.
 
+Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE),
+at your option.
+
 Status: M0 (probe skeleton). `hoptic trace <host>` does continuous mtr-style
 tracing on stdout; see [PLAN.md](PLAN.md) for the architecture, decisions,
 roadmap and known caveats.

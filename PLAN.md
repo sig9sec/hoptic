@@ -32,6 +32,7 @@ Design principles:
 | Frontend build | Vite + npm, vanilla TypeScript (no framework)                   |
 | Network scope  | Bind localhost only, no auth                                    |
 | Retention      | Raw rounds ~7 days, hourly aggregates kept forever              |
+| License        | MIT OR Apache-2.0                                               |
 
 ## Architecture
 
@@ -165,12 +166,14 @@ Each milestone ends with something runnable and manually verifiable.
 - Makefile target documenting `setcap cap_net_raw+ep` on the binary.
 - Done when: `hoptic trace 1.1.1.1` prints hops and RTTs as a normal user
   after setcap, and fails with a clear message when the capability is missing.
-- Status (2026-11-05): code complete and committed. The missing-capability
-  error path is verified; the setcap'd run still needs one `make setcap-debug`
-  on the author's machine. `hoptic trace` supports icmp/paris (default),
-  tcp classic to a fixed port and udp/paris, cumulative mtr-style stats
-  (loss, last/avg/best/worst, jitter, stdev), multi-address hop marking and a
-  tty live-refresh mode.
+- Status (2026-11-06): missing-capability error path verified. A setcap'd
+  TCP trace to 1.1.1.1 reaches the destination. ICMP and UDP on that same
+  run saw only the gateway; `--round-duration` exists so that can be retested
+  with a round longer than the observed ~1.3s ICMP echo. A rebuild drops the
+  file capability, so that retest needs `make setcap-debug` again.
+  `hoptic trace` supports icmp/paris (default), tcp classic to a fixed port
+  and udp/paris, cumulative mtr-style stats, multi-address hop marking and a
+  tty live-refresh mode. The table stops at the first destination reply.
 
 ### M1 - engine
 - TOML config load/validate; multi-target tracer supervision; mpsc ingestion.

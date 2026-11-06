@@ -2,6 +2,9 @@
 name = "hoptic"
 version = "0.1.0"
 edition = "2024"
+authors = ["Michele Federici <michele@federici.tech>"]
+license = "MIT OR Apache-2.0"
+description = "Linux network path monitor and visualizer"
 
 [dependencies]
 anyhow = "1.0.104"
