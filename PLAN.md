@@ -41,7 +41,7 @@ Design principles:
 ```
 hoptic (single binary, tokio runtime)
 ├── probe        one trippy-core Tracer thread per target; rounds -> mpsc
-├── enrich       rdns (hickory-resolver), ASN + geo (maxminddb), cached
+├── enrich       rdns (system resolver), ASN + geo (maxminddb), cached
 ├── store        SQLite writer (WAL, batched inserts), queries for the API
 ├── analyze      baselines, route-change detection, loss classification
 └── web          axum: REST for history + /ws for live push
@@ -87,12 +87,20 @@ live views without hitting the database.
 ### Enrichment
 
 - `maxminddb` crate reads GeoLite2-City and GeoLite2-ASN `.mmdb` files from
-  hoptic's data dir. `hoptic update-geo` (and a periodic check at startup)
-  downloads fresh copies using the license key from config. Databases are
-  never redistributed, only fetched per installation (MaxMind terms).
-- The license key lives in `config.toml`, which is gitignored. The repo ships
-  `config.toml.example` only.
-- Reverse DNS via `hickory-resolver`, 2s timeout, negative caching.
+  hoptic's data dir. `hoptic update-geo` (and a check at startup) downloads
+  fresh copies. Databases are never redistributed, only fetched per
+  installation (MaxMind terms).
+- The download uses MaxMind's permalink API: account id and license key as
+  HTTP basic auth, not a license key in the query string. A HEAD request
+  checks `Last-Modified` and does not count against the daily download limit;
+  the archive is fetched only when the build is newer, then checked against
+  the published sha256. The license key lives in `config.toml`, which is
+  gitignored. The repo ships `config.toml.example` only. Without credentials,
+  serve still runs and leaves geo columns empty.
+- Reverse DNS via the system resolver (`getnameinfo`), 2s timeout, negative
+  caching in hoptic. The current `hickory-resolver` wants a tokio runtime for
+  a PTR lookup the system resolver already does, and the system resolver is
+  the machine's own DNS view.
 - Enrichment results are cached by IP (TTL ~1 day) and snapshotted into stored
   hop rows, so history stays stable even when the geo database changes later.
 
@@ -108,10 +116,14 @@ live views without hitting the database.
   snapshotted hostname, ASN, and geo. Loss, averages, and jitter are computed
   when read. Storing those cumulatively and summing rows would double-count.
 - `events` - route changes, latency anomalies, loss episodes, unreachability
-- `agg_hourly` - the only cumulative table. Keyed by (target, hop IP), not by
-  TTL. TTL is a position: insert a hop and every later TTL slides, so a TTL
-  series mixes unrelated routers. An IP that moves is a new series. Columns:
-  p50/p95/p99, loss, jitter. Raw rounds are purged after ~7 days.
+- `agg_hourly` - the only cumulative table. Keyed by (target, hop IP, UTC
+  hour), not by TTL. TTL is a position: insert a hop and every later TTL
+  slides, so a TTL series mixes unrelated routers. An IP that moves is a new
+  series. Columns: samples (replies), timeouts, p50/p95/p99, jitter. Loss is
+  `timeouts / (samples + timeouts)`. A timeout is attributed to an IP only
+  when every reply at that TTL in the same hour came from that IP. A split
+  TTL, or a TTL that never answered, leaves its timeouts unattributed. Raw
+  rounds are purged after ~7 days, and only after the hour has been rolled up.
 
 ### Analysis (v1 heuristics, all local)
 
@@ -185,8 +197,10 @@ hoptic/
 ├── src/
 │   ├── main.rs           CLI (clap): serve | trace <host> | update-geo
 │   ├── config.rs
-│   ├── probe.rs          trippy-core adapter + per-target supervisor
+│   ├── probe.rs          trippy-core adapter
+│   ├── serve.rs          per-target supervisor and headless serve
 │   ├── enrich.rs         rdns + mmdb + cache
+│   ├── geo.rs            GeoLite2 download
 │   ├── store.rs          schema, migrations, writer, retention
 │   ├── analyze.rs        baselines, route hashes, event emitters
 │   └── web/              axum router, REST, WebSocket broadcast
@@ -213,9 +227,8 @@ Each milestone ends with something runnable and manually verifiable.
   at the gateway did not reproduce, including at the default 1s round; a 1.3s
   ping from that same session was not the steady RTT. `--round-duration`
   remains for slow paths. The table stops at the first destination reply.
-  Not done, and not blocking M1: an alternate screen restored on Ctrl-C, and
-  moving the clap enum out of `probe.rs` before `serve` starts sharing that
-  module.
+  Not done, and not blocking later milestones: an alternate screen restored
+  on Ctrl-C. The clap enum has moved off `ProbeProtocol`.
 
 ### M1 - engine
 - TOML config load/validate; multi-target tracer supervision; mpsc ingestion.
@@ -227,6 +240,12 @@ Each milestone ends with something runnable and manually verifiable.
 - `hoptic update-geo` downloader; `hoptic serve` runs headless with tracing logs.
 - Done when: an overnight run against 3+ targets leaves complete rounds, hops
   and snapshots in the DB with stable memory and no unbounded growth.
+- Status (2026-11-06): code complete. `hoptic serve` supervises one one-round
+  tracer thread per target (trippy cannot be cancelled mid-round) and a writer
+  thread owns SQLite. SIGHUP reloads the target list between rounds. The
+  `events` table exists and stays empty until M4. tokio is not a dependency
+  yet; it arrives with axum in M2. Not yet done: the overnight run. A rebuild
+  drops the file capability, so that run needs `make setcap-debug` first.
 
 ### M2 - live UI
 - axum server, WebSocket broadcast, Vite/TS scaffold embedded via rust-embed.
@@ -285,3 +304,7 @@ Each milestone ends with something runnable and manually verifiable.
   This is a physical limit of the method, not a missing feature.
 - A file capability does not survive `cargo build`. `make setcap` has to be
   run again after every rebuild.
+- `CAP_NET_RAW` is held for the process lifetime, including across SIGHUP.
+  A reload that adds a target opens new sockets. A removed target finishes
+  the round it is in (up to the round duration) and is not replaced until
+  that thread exits, so a config change does not probe the same target twice.

@@ -13,6 +13,7 @@ runtime (`CAP_NET_RAW` via setcap), history in SQLite, UI on localhost.
 Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE),
 at your option.
 
-Status: M0 (probe skeleton). `hoptic trace <host>` does continuous mtr-style
-tracing on stdout; see [PLAN.md](PLAN.md) for the architecture, decisions,
-roadmap and known caveats.
+Status: M1 (engine). `hoptic trace <host>` prints a live table.
+`hoptic serve` probes the targets in `config.toml` and stores each round in
+SQLite. See [PLAN.md](PLAN.md) for the architecture, decisions, roadmap and
+known caveats.
