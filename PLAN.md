@@ -24,10 +24,12 @@ Design principles:
 |----------------|-----------------------------------------------------------------|
 | Backend        | Rust + `trippy-core` (pinned exact version, see Risks)          |
 | UI delivery    | Web app served by hoptic on localhost, WebSocket push           |
-| Map            | MapLibre GL JS + deck.gl ArcLayer                               |
+| Map            | MapLibre GL JS + deck.gl ArcLayer, local PMTiles basemap        |
 | Geo/ASN data   | MaxMind GeoLite2 City + ASN, auto-downloaded with license key   |
 | Probe protocol | ICMP by default; TCP 443 available as "real traffic" mode       |
-| Privileges     | No root. Binary gets `CAP_NET_RAW` via setcap at install time.  |
+| Address family | IPv4, then IPv6 if the name has no A record                     |
+| Round interval | 1s for `hoptic trace`; 30s default for the daemon, per target   |
+| Privileges     | `setcap cap_net_raw+p`. Held for the process lifetime.          |
 | Alerting       | UI event feed only, for now                                     |
 | Frontend build | Vite + npm, vanilla TypeScript (no framework)                   |
 | Network scope  | Bind localhost only, no auth                                    |
@@ -58,10 +60,29 @@ live views without hitting the database.
 - ICMP + Paris ECMP strategy by default (Paris keeps the flow identifier
   constant so ECMP does not fabricate paths that never existed). TCP tracing
   falls back to the classic strategy with a fixed destination port: trippy does
-  not support Paris/Dublin for TCP.
-- Per-target config: host, protocol (icmp/tcp), port, first/max TTL, probe
-  count, round interval, read timeout.
+  not support Paris/Dublin for TCP. Because of that, TCP traces can still
+  split across equal-cost paths; a hop that answers from more than one address
+  is a sign of that, not a measurement error.
+- One probe per TTL per round. trippy has no "N probes per hop" knob, so a
+  round is the sample. There is no separate probe-count setting.
+- Per-target config: host, protocol (icmp/tcp/udp), port, address family,
+  first/max TTL, round duration, read timeout.
+- Round duration defaults to 1s for `hoptic trace` (interactive) and 30s for
+  the daemon. A daemon watching several targets at 1 round/second is a lot of
+  probe traffic, and it is what makes ICMP rate-limits look like outages.
+- Hostnames resolve IPv4 first, then IPv6. The first address from the resolver
+  is often IPv6, and a broken v6 path should not win by accident.
+- A reply ends the path even when its source address is not the probed
+  address (NAT, or a reply from another interface). Hops past that TTL are
+  not part of the path: a TCP SYN with spare TTL still gets an answer from
+  the target.
 - Ad-hoc single-shot traces reuse the same adapter with `MaxRounds(1)`.
+- `CAP_NET_RAW` is granted as permitted only (`cap_net_raw+p`). The process
+  raises it to effective at startup. It is held for the process lifetime:
+  a SIGHUP that adds a target has to open new sockets. Dropping the capability
+  after the first connect, or splitting a privileged helper, is not worth a
+  second architecture for a personal localhost tool. A rebuild replaces the
+  binary, so setcap must be re-run after every build.
 
 ### Enrichment
 
@@ -69,6 +90,8 @@ live views without hitting the database.
   hoptic's data dir. `hoptic update-geo` (and a periodic check at startup)
   downloads fresh copies using the license key from config. Databases are
   never redistributed, only fetched per installation (MaxMind terms).
+- The license key lives in `config.toml`, which is gitignored. The repo ships
+  `config.toml.example` only.
 - Reverse DNS via `hickory-resolver`, 2s timeout, negative caching.
 - Enrichment results are cached by IP (TTL ~1 day) and snapshotted into stored
   hop rows, so history stays stable even when the geo database changes later.
@@ -79,21 +102,34 @@ live views without hitting the database.
   source of truth; this table is the DB-side identity for foreign keys)
 - `rounds` - one row per completed trace round: timestamps, duration,
   completion reason, hop count, route hashes (see Analysis)
-- `hops` - one row per (round, ttl): address, hostname snapshot, ASN, geo
-  snapshot, probes sent/received, loss pct, last/best/avg RTT, jitter
+- `hops` - one sample per (round, ttl), never a running total. Columns:
+  address or timeout, reply kind (echo, time exceeded, unreachable, or a
+  direct TCP/UDP answer), whether this hop is the destination, RTT, and
+  snapshotted hostname, ASN, and geo. Loss, averages, and jitter are computed
+  when read. Storing those cumulatively and summing rows would double-count.
 - `events` - route changes, latency anomalies, loss episodes, unreachability
-- `agg_hourly` - hourly per-(target, hop) percentiles (p50/p95/p99), loss,
-  jitter; raw rounds purged after ~7 days by a retention task
+- `agg_hourly` - the only cumulative table. Keyed by (target, hop IP), not by
+  TTL. TTL is a position: insert a hop and every later TTL slides, so a TTL
+  series mixes unrelated routers. An IP that moves is a new series. Columns:
+  p50/p95/p99, loss, jitter. Raw rounds are purged after ~7 days.
 
 ### Analysis (v1 heuristics, all local)
 
-- Route change detection: hash the per-round hop IP sequence and the ASN
-  sequence. ASN path change -> warning event; IP change with same ASN path ->
-  informational event. Silent hops (`* * *`) are treated as "unknown" slots
-  that do not break hash comparison by themselves.
-- Latency anomalies: per (target, hop) EWMA baseline + MAD-based deviation,
+- Route change detection hashes the hop sequence and the ASN sequence, with
+  a silent hop stored as unknown. Unknown is not a wildcard and not an
+  omitted hop, so `A * C` and `A B C` are different hashes. A new hash alerts
+  only after it repeats for k consecutive rounds (default 3); one missed
+  probe is not a route change.
+  - Filling an unknown (`A * C` becomes `A B C`, and stays that way) is
+    informational: a hop was learned.
+  - `A B C` becoming `A * C` is a miss, not a change. If the next stable hash
+    differs, that later hash is what gets classified.
+  - An observed address changing is a route change. ASN-path change is a
+    warning. An IP change with the same ASN path is informational.
+- Latency anomalies: per (target, hop IP) EWMA baseline + MAD-based deviation,
   alert only after k consecutive abnormal rounds (k configurable, default 3).
-  Uses percentiles from the ring buffer, never means.
+  Uses percentiles from the ring buffer, never means. Keying this by TTL would
+  follow the wrong router after a route change.
 - Loss classification: hop loss counts only if it carries through to the final
   hop. A mid-path hop with loss/latency spike while downstream hops are clean
   is marked "rate-limited ICMP" (informational), not an anomaly. This is the
@@ -112,7 +148,8 @@ REST (localhost):
 
 - `GET /api/targets` - targets with live status and current path summary
 - `GET /api/targets/:id/rounds?since=` - history for replay
-- `GET /api/targets/:id/hopseries?ttl=&window=` - per-hop time series
+- `GET /api/targets/:id/hopseries?addr=&window=` - per-hop time series, keyed
+  by hop IP (TTL is a position, not an identity)
 - `GET /api/targets/:id/events`, `GET /api/events` - event history
 - `POST /api/probe` - run an ad-hoc single-shot trace to any host, results
   streamed on the same WebSocket
@@ -123,11 +160,15 @@ to reload.
 
 ### Frontend (single page, tabs per view)
 
-- Map view: MapLibre GL + deck.gl ArcLayer. One arc per consecutive located
-  hop pair, colored by per-hop latency (green -> yellow -> red by deviation
-  from baseline), animated flow. Unlocated or silent hops render as dashed
-  "unknown segment" lines. ASN labels on nodes. Clicking a hop syncs with the
-  table and charts.
+- Map view: MapLibre GL + deck.gl (`@deck.gl/maplibre`) ArcLayer, over a
+  local PMTiles extract rather than a public tile CDN. A coarse world file is
+  enough: router geolocation is city-level, and a CDN would break the
+  "one binary plus local data" shape. One arc per consecutive located hop
+  pair, colored by per-hop latency (green to yellow to red by deviation from
+  baseline), animated flow. Two hops that geolocate to the same point stack
+  their labels and do not draw a zero-length arc. Unlocated or silent hops
+  render as dashed "unknown segment" lines. ASN labels on nodes. Clicking a
+  hop syncs with the table and charts.
 - Table view: MTR-style live hop table (ttl, addr, hostname, ASN, loss%,
   last/avg/best RTT, jitter) with per-hop heatmap timeline of recent rounds
   (uPlot or canvas grid: color = RTT, gray = loss, dark = no reply).
@@ -140,7 +181,7 @@ to reload.
 hoptic/
 ├── Cargo.toml            single crate (split to workspace only if it hurts)
 ├── Makefile              build, setcap, install, frontend build
-├── config.toml           example config
+├── config.toml.example   committed example; real config.toml is gitignored
 ├── src/
 │   ├── main.rs           CLI (clap): serve | trace <host> | update-geo
 │   ├── config.rs
@@ -163,21 +204,25 @@ Each milestone ends with something runnable and manually verifiable.
 ### M0 - walking skeleton
 - Cargo project, pinned deps, CLI skeleton with `trace` subcommand.
 - trippy-core adapter: single ICMP trace to a host, rounds to stdout.
-- Makefile target documenting `setcap cap_net_raw+ep` on the binary.
+- Makefile target documenting `setcap cap_net_raw+p` on the binary.
 - Done when: `hoptic trace 1.1.1.1` prints hops and RTTs as a normal user
   after setcap, and fails with a clear message when the capability is missing.
-- Status (2026-11-06): missing-capability error path verified. A setcap'd
-  TCP trace to 1.1.1.1 reaches the destination. ICMP and UDP on that same
-  run saw only the gateway; `--round-duration` exists so that can be retested
-  with a round longer than the observed ~1.3s ICMP echo. A rebuild drops the
-  file capability, so that retest needs `make setcap-debug` again.
-  `hoptic trace` supports icmp/paris (default), tcp classic to a fixed port
-  and udp/paris, cumulative mtr-style stats, multi-address hop marking and a
-  tty live-refresh mode. The table stops at the first destination reply.
+- Status (2026-11-06): done. The missing-capability path fails with a clear
+  message. After setcap, ICMP, UDP, and TCP to 1.1.1.1 all reach the
+  destination (about 12 ms on this path). An earlier ICMP/UDP run that stopped
+  at the gateway did not reproduce, including at the default 1s round; a 1.3s
+  ping from that same session was not the steady RTT. `--round-duration`
+  remains for slow paths. The table stops at the first destination reply.
+  Not done, and not blocking M1: an alternate screen restored on Ctrl-C, and
+  moving the clap enum out of `probe.rs` before `serve` starts sharing that
+  module.
 
 ### M1 - engine
 - TOML config load/validate; multi-target tracer supervision; mpsc ingestion.
-- SQLite schema, migrations, batched writer, retention task.
+  Daemon round interval defaults to 30s, overridable per target.
+- SQLite schema as specified above (per-round samples, not cumulative hop
+  stats; hourly aggregates keyed by hop IP), migrations, batched writer,
+  retention task.
 - Enrichment: GeoLite2 City + ASN lookup, rdns, IP cache, snapshot into hops.
 - `hoptic update-geo` downloader; `hoptic serve` runs headless with tracing logs.
 - Done when: an overnight run against 3+ targets leaves complete rounds, hops
@@ -191,8 +236,9 @@ Each milestone ends with something runnable and manually verifiable.
   updating live every round.
 
 ### M3 - the map
-- MapLibre + deck.gl integration, arcs per hop pair, latency coloring,
-  animation, ASN labels, unknown-segment handling, map/table cross-linking.
+- MapLibre + deck.gl over a local PMTiles basemap. Arcs per hop pair, latency
+  coloring, animation, ASN labels, unknown-segment handling, no zero-length
+  arcs for colocated hops, map/table cross-linking.
 - Done when: route changes are visibly followed live and the UI stays smooth
   on the author's machine with all targets active.
 
@@ -220,20 +266,22 @@ Each milestone ends with something runnable and manually verifiable.
 - `trippy-core` is 0.x and documented as unstable. Mitigation: pin the exact
   version in Cargo.lock, wrap every use behind `src/probe.rs` so an upgrade
   touches one file, and follow its releases.
-- `trippy-core` 0.13.0 unprivileged mode does not work on Linux (verified
-  empirically, and still present on upstream master as of 2026-11-05): the
-  icmp path sets `IP_HDRINCL` on a datagram socket, which the kernel rejects
-  with `EOPNOTSUPP`, and the udp path sends probes from plain udp sockets
-  whose ICMP errors are never received (the receive side is a datagram icmp
-  socket that only sees probes sent through itself). Consequence: hoptic
-  requires `CAP_NET_RAW` on Linux, which is the planned privilege model
-  anyway. An unprivileged fallback would need an upstream fix (skip
-  `IP_HDRINCL` for dgram sockets) or a patched fork; worth filing upstream.
+- `trippy-core` 0.13.0 unprivileged mode does not work on Linux. The CLI docs
+  already say it is macOS-only (#741, #101). The library does not refuse it:
+  IPv4 ICMP crashes during socket setup (`IP_HDRINCL` on a datagram socket,
+  errno 92), and UDP runs and records total loss because replies are read
+  from a socket that cannot see those probes. Skipping `IP_HDRINCL` is not a
+  fix: IPv4 ICMP also sends a crafted IP header and never sets `IP_TTL`. The
+  IPv6 ICMP path is shaped differently and was not tested. hoptic requires
+  `CAP_NET_RAW` on Linux, which is the planned privilege model anyway.
+- Holding `CAP_NET_RAW` for the process lifetime means the same process that
+  serves the UI can forge raw packets. Accepted for a personal tool bound to
+  localhost. Revisit only if hoptic is ever exposed beyond that.
 - Router geolocation is approximate by nature; the UI labels it as such and
   keeps the ASN view primary. Sanity check: an RTT below the speed-of-light
   minimum for the claimed distance means the location is wrong, so the map
   renderer will down-rank impossible placements rather than draw absurd arcs.
 - One vantage point cannot see the reverse path or the real application flow.
   This is a physical limit of the method, not a missing feature.
-- CAP_NET_RAW on the binary means anything that can execute it can forge raw
-  packets; acceptable for a personal tool, worth remembering anyway.
+- A file capability does not survive `cargo build`. `make setcap` has to be
+  run again after every rebuild.
