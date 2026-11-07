@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
 use trippy_core::{
@@ -170,6 +171,18 @@ where
         builder = builder.read_timeout(read_timeout);
     }
 
+    // Each tracer needs its own ICMP identifier and sequence window. Linux
+    // delivers ICMP replies to every raw socket, and trippy accepts a reply
+    // whose identifier is 0 or matches the tracer. The default identifier is
+    // 0, so concurrent ICMP traces all accept each other's replies. A reply
+    // for a sequence this tracer has not sent yet trips a debug assertion
+    // and kills the thread. A fresh id per run also drops a late reply from
+    // the previous round, which would otherwise land in the reset window.
+    let (trace_id, initial_sequence) = next_probe_identity();
+    builder = builder
+        .trace_identifier(trace_id)
+        .initial_sequence(initial_sequence);
+
     // Strategy notes:
     // - paris keeps the flow id constant so ECMP hashing does not scatter
     //   probes of one trace across parallel paths
@@ -192,6 +205,29 @@ where
         .build()?
         .run_with(|round| on_round(&to_round_data(round, config.target)))?;
     Ok(())
+}
+
+/// trippy's per-round sequence span. Windows this far apart do not overlap.
+const SEQUENCE_WINDOW: u16 = 512;
+
+/// Highest initial sequence trippy accepts: two windows below `u16::MAX`.
+const MAX_INITIAL_SEQUENCE: u16 = u16::MAX - (SEQUENCE_WINDOW * 2);
+
+/// A non-zero ICMP identifier and a sequence window that does not overlap
+/// another live tracer. Identifier 0 is trippy's "accept any" value.
+fn next_probe_identity() -> (u16, u16) {
+    static NEXT: AtomicU16 = AtomicU16::new(1);
+    let id = loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            break id;
+        }
+    };
+    let windows = u32::from(MAX_INITIAL_SEQUENCE) / u32::from(SEQUENCE_WINDOW);
+    let window = u32::from(id) % windows;
+    let initial = window * u32::from(SEQUENCE_WINDOW) + 1;
+    let initial = u16::try_from(initial).unwrap_or(1);
+    (id, initial)
 }
 
 fn reply_kind(icmp: trippy_core::IcmpPacketType) -> ReplyKind {
@@ -404,6 +440,19 @@ mod tests {
         assert_eq!(data.hops[1].addr, None);
         assert_eq!(data.hops[1].reply, None);
         assert!(!data.hops[1].destination);
+    }
+
+    #[test]
+    fn probe_identities_do_not_share_a_window() {
+        let (first_id, first_seq) = next_probe_identity();
+        let (second_id, second_seq) = next_probe_identity();
+        assert_ne!(first_id, 0);
+        assert_ne!(second_id, 0);
+        assert_ne!(first_id, second_id);
+        assert_ne!(first_seq, second_seq);
+        assert!(first_seq <= MAX_INITIAL_SEQUENCE);
+        assert!(second_seq <= MAX_INITIAL_SEQUENCE);
+        assert!(first_seq.abs_diff(second_seq) >= SEQUENCE_WINDOW);
     }
 
     #[test]

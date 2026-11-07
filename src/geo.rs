@@ -18,6 +18,10 @@ use crate::config::{Config, GeoCredentials};
 
 const EDITIONS: [&str; 2] = ["GeoLite2-City", "GeoLite2-ASN"];
 
+/// ureq refuses a body above 10MB unless the caller raises the limit.
+/// GeoLite2-City is larger than that.
+const MAX_DOWNLOAD_BYTES: u64 = 100 * 1024 * 1024;
+
 pub fn download_url(edition: &str, suffix: &str) -> String {
     format!("https://download.maxmind.com/geoip/databases/{edition}/download?suffix={suffix}")
 }
@@ -140,8 +144,10 @@ fn fetch(
     } else {
         response
             .body_mut()
+            .with_config()
+            .limit(MAX_DOWNLOAD_BYTES)
             .read_to_vec()
-            .with_context(|| format!("read {edition} download"))?
+            .map_err(|err| anyhow!("read {edition} download: {err}"))?
     };
     Ok(Fetched {
         last_modified,

@@ -65,6 +65,10 @@ live views without hitting the database.
   is a sign of that, not a measurement error.
 - One probe per TTL per round. trippy has no "N probes per hop" knob, so a
   round is the sample. There is no separate probe-count setting.
+- Each tracer gets its own ICMP identifier and sequence window. Linux hands
+  every ICMP reply to every raw socket, and trippy's default identifier is 0,
+  which means "accept any". Concurrent ICMP traces with that default accept
+  each other's replies.
 - Per-target config: host, protocol (icmp/tcp/udp), port, address family,
   first/max TTL, round duration, read timeout.
 - Round duration defaults to 1s for `hoptic trace` (interactive) and 30s for

@@ -88,6 +88,9 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
             supervisor.reload();
         }
         supervisor.reap();
+        // A thread that exited on its own (a panic outside the probe call)
+        // is started again. A thread that is still in a round is left alone.
+        supervisor.reconcile();
         thread::sleep(Duration::from_millis(200));
     }
     tracing::info!("stopping; the round in progress will not be stored");
@@ -106,7 +109,7 @@ fn refresh_geo(config: &Config) {
         return;
     }
     if let Err(err) = crate::geo::ensure_current(config) {
-        tracing::warn!("geo database update failed: {err}");
+        tracing::warn!("geo database update failed: {err:#}");
     }
 }
 
@@ -339,24 +342,40 @@ fn probe_loop(
         let protocol = spec.protocol;
         let port = spec.port;
         let started = Instant::now();
-        let result = probe::run(&cfg, move |round| {
-            let report = RoundReport {
-                host: host.clone(),
-                protocol,
-                port,
-                probed_addr: addr,
-                completed_at: SystemTime::now(),
-                duration: started.elapsed(),
-                round: round.clone(),
-            };
-            if tx.send(report).is_err() {
-                failed_flag.store(true, Ordering::Relaxed);
-            }
-        });
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            probe::run(&cfg, |round| {
+                let report = RoundReport {
+                    host: host.clone(),
+                    protocol,
+                    port,
+                    probed_addr: addr,
+                    completed_at: SystemTime::now(),
+                    duration: started.elapsed(),
+                    round: round.clone(),
+                };
+                if tx.send(report).is_err() {
+                    failed_flag.store(true, Ordering::Relaxed);
+                }
+            })
+        }));
         if failed.load(Ordering::Relaxed) {
             tracing::error!(target = %spec.host, "store closed");
             break;
         }
+        let result = match result {
+            Ok(result) => result,
+            Err(payload) => {
+                tracing::error!(
+                    target = %spec.host,
+                    panic = %panic_message(&payload),
+                    "probe panicked"
+                );
+                if !sleep_interruptible(&global_stop, &local_stop, Duration::from_secs(5)) {
+                    break;
+                }
+                continue;
+            }
+        };
         if let Err(err) = result {
             if matches!(err, probe::ProbeError::MissingPrivilege) {
                 tracing::error!("{err}");
@@ -368,6 +387,16 @@ fn probe_loop(
                 break;
             }
         }
+    }
+}
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown panic".to_string()
     }
 }
 
