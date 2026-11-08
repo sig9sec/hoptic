@@ -2,7 +2,7 @@
 //! target identity so rounds can reference it.
 
 use std::fs;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
@@ -18,13 +18,22 @@ const DEFAULT_ROUND: Duration = Duration::from_secs(30);
 const DEFAULT_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const MIN_RETENTION: Duration = Duration::from_secs(60 * 60);
 
+/// The UI bind address. Loopback only: hoptic has no authentication.
+pub const DEFAULT_WEB_LISTEN: &str = "127.0.0.1:7700";
+
 /// Loaded config. The license key is redacted in `Debug`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Config {
     pub data_dir: PathBuf,
     pub retention: Duration,
+    pub web: WebConfig,
     pub geo: Option<GeoCredentials>,
     pub targets: Vec<TargetConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebConfig {
+    pub listen: SocketAddr,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -47,6 +56,7 @@ impl std::fmt::Debug for Config {
         f.debug_struct("Config")
             .field("data_dir", &self.data_dir)
             .field("retention", &self.retention)
+            .field("web", &self.web)
             .field("geo", &self.geo)
             .field("targets", &self.targets)
             .finish()
@@ -163,12 +173,31 @@ pub fn parse(text: &str) -> anyhow::Result<Config> {
             None => default_data_dir(),
         },
         retention,
+        web: WebConfig {
+            listen: match file.web.as_ref().and_then(|web| web.listen.as_deref()) {
+                Some(raw) => parse_listen(raw)?,
+                None => parse_listen(DEFAULT_WEB_LISTEN)?,
+            },
+        },
         geo: match file.geo {
             Some(geo) => Some(build_geo(geo)?),
             None => None,
         },
         targets,
     })
+}
+
+fn parse_listen(raw: &str) -> anyhow::Result<SocketAddr> {
+    let listen = SocketAddr::from_str(raw.trim()).map_err(|_| {
+        anyhow!("web.listen {raw} is not an ip:port address like \"{DEFAULT_WEB_LISTEN}\"")
+    })?;
+    if !listen.ip().is_loopback() {
+        anyhow::bail!(
+            "web.listen {} is not a loopback address; hoptic serves an unauthenticated UI",
+            listen
+        );
+    }
+    Ok(listen)
 }
 
 fn build_geo(geo: FileGeo) -> anyhow::Result<GeoCredentials> {
@@ -193,7 +222,9 @@ fn build_target(
     defaults: &ProbeDefaults,
 ) -> anyhow::Result<TargetConfig> {
     let where_ = format!("targets[{index}]");
-    let host = target.host.trim().to_string();
+    // Hostnames are case-insensitive and the database identity uses the host
+    // string verbatim, so the parsed form is normalized once, here.
+    let host = target.host.trim().to_ascii_lowercase();
     if host.is_empty() {
         anyhow::bail!("{where_}.host is empty");
     }
@@ -324,6 +355,7 @@ struct FileConfig {
     retention: Option<String>,
     geo: Option<FileGeo>,
     probe: Option<FileProbe>,
+    web: Option<FileWeb>,
     #[serde(default)]
     targets: Vec<FileTarget>,
 }
@@ -344,6 +376,12 @@ struct FileProbe {
     max_ttl: Option<u8>,
     round_duration: Option<String>,
     read_timeout: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileWeb {
+    listen: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -372,6 +410,69 @@ mod tests {
         assert_eq!(config.targets[0].protocol, ProbeProtocol::Icmp);
         assert_eq!(config.targets[0].round_duration, Duration::from_secs(30));
         assert_eq!(config.retention, DEFAULT_RETENTION);
+        assert_eq!(
+            config.web.listen,
+            SocketAddr::from_str(DEFAULT_WEB_LISTEN).unwrap()
+        );
+    }
+
+    #[test]
+    fn web_listen_defaults_to_loopback_and_rejects_other_hosts() {
+        let config = parse(
+            r#"
+            [[targets]]
+            host = "1.1.1.1"
+            "#,
+        )
+        .unwrap();
+        assert!(config.web.listen.ip().is_loopback());
+
+        let config = parse(
+            r#"
+            [web]
+            listen = "127.0.0.2:8123"
+            [[targets]]
+            host = "1.1.1.1"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.web.listen.port(), 8123);
+
+        let err = parse(
+            r#"
+            [web]
+            listen = "0.0.0.0:8123"
+            [[targets]]
+            host = "1.1.1.1"
+            "#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("loopback"), "{err}");
+
+        let err = parse(
+            r#"
+            [web]
+            listen = "not an address"
+            [[targets]]
+            host = "1.1.1.1"
+            "#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("ip:port"), "{err}");
+    }
+
+    #[test]
+    fn hosts_are_normalized_to_lowercase() {
+        let config = parse(
+            r#"
+            [[targets]]
+            host = "  Eva.Fhack.Me "
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.targets[0].host, "eva.fhack.me");
     }
 
     #[test]
