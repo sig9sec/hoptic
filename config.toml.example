@@ -8,6 +8,11 @@
 # How long to keep raw rounds. Hourly aggregates are kept. Minimum 1h.
 # retention = "7d"
 
+# Where the web UI listens. Loopback ip:port only: the UI has no
+# authentication. Changing this needs a restart; SIGHUP only reloads targets.
+# [web]
+# listen = "127.0.0.1:7700"
+
 # MaxMind account id and license key. Both are required to download GeoLite2.
 # Without this section, hoptic still records paths and reverse DNS.
 # [geo]
