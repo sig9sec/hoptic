@@ -4,6 +4,11 @@
 //! is the only cumulative table, keyed by hop IP. A timeout is attributed to
 //! an IP only when every reply at that ttl in the same hour came from that
 //! IP. Loss for a row is `timeouts / (samples + timeouts)`.
+//!
+//! An hour is rolled up exactly once (`rolled_hours` marks it done, in the
+//! same transaction). Retention deletes raw rounds with a millisecond cutoff
+//! that can fall inside an hour, so recomputing a rolled hour from whatever
+//! rounds remain would silently drop the rest from the aggregates.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -209,7 +214,20 @@ impl Store {
                 .query_row("SELECT version FROM schema_migrations", [], |row| {
                     row.get(0)
                 })?;
-        if version != 1 {
+        for (from, to, migration) in MIGRATIONS {
+            if version == *from {
+                self.conn
+                    .execute_batch(migration)
+                    .with_context(|| format!("migrate database from version {from} to {to}"))?;
+                tracing::info!("database migrated to schema version {to}");
+            }
+        }
+        let version: i64 =
+            self.conn
+                .query_row("SELECT version FROM schema_migrations", [], |row| {
+                    row.get(0)
+                })?;
+        if version != SCHEMA_VERSION {
             anyhow::bail!("unsupported database schema version {version}");
         }
         Ok(())
@@ -276,12 +294,23 @@ fn insert_round(tx: &Transaction<'_>, round: &CompletedRound) -> anyhow::Result<
     Ok(round_id)
 }
 
+/// An hour is rolled up exactly once. Retention deletes raw rounds with a
+/// millisecond cutoff, so the cutoff can fall inside an hour and leave only
+/// part of it behind; recomputing such an hour would silently drop the
+/// deleted rounds from aggregates that are supposed to live forever. The
+/// `rolled_hours` marker is written in the same transaction as the
+/// aggregates, so an hour is either fully counted or not yet touched.
 fn rollup_completed(tx: &Transaction<'_>, now_ms: i64) -> anyhow::Result<()> {
     let current_hour = hour_start(now_ms);
     let mut stmt = tx.prepare(
-        "SELECT DISTINCT target_id, (completed_at / ?1) * ?1
-         FROM rounds
-         WHERE completed_at < ?2",
+        "SELECT DISTINCT r.target_id, (r.completed_at / ?1) * ?1
+         FROM rounds r
+         WHERE r.completed_at < ?2
+           AND NOT EXISTS (
+               SELECT 1 FROM rolled_hours m
+               WHERE m.target_id = r.target_id
+                 AND m.hour = (r.completed_at / ?1) * ?1
+           )",
     )?;
     let hours: Vec<(i64, i64)> = stmt
         .query_map(params![HOUR_MS, current_hour], |row| {
@@ -314,6 +343,10 @@ fn rollup_completed(tx: &Transaction<'_>, now_ms: i64) -> anyhow::Result<()> {
                 ],
             )?;
         }
+        tx.execute(
+            "INSERT OR IGNORE INTO rolled_hours (target_id, hour) VALUES (?1, ?2)",
+            params![target_id, hour],
+        )?;
     }
     Ok(())
 }
@@ -496,7 +529,7 @@ const SCHEMA: &str = "
 CREATE TABLE schema_migrations (
     version INTEGER NOT NULL
 );
-INSERT INTO schema_migrations (version) VALUES (1);
+INSERT INTO schema_migrations (version) VALUES (2);
 
 CREATE TABLE targets (
     id INTEGER PRIMARY KEY,
@@ -561,7 +594,32 @@ CREATE TABLE agg_hourly (
     jitter_us INTEGER,
     PRIMARY KEY (target_id, addr, hour)
 );
+
+CREATE TABLE rolled_hours (
+    target_id INTEGER NOT NULL REFERENCES targets(id),
+    hour INTEGER NOT NULL,
+    PRIMARY KEY (target_id, hour)
+);
 ";
+
+/// Current schema version.
+const SCHEMA_VERSION: i64 = 2;
+
+/// Ordered migrations: (from, to, sql).
+const MIGRATIONS: &[(i64, i64, &str)] = &[(
+    1,
+    2,
+    "
+     CREATE TABLE rolled_hours (
+         target_id INTEGER NOT NULL REFERENCES targets(id),
+         hour INTEGER NOT NULL,
+         PRIMARY KEY (target_id, hour)
+     );
+     INSERT INTO rolled_hours (target_id, hour)
+       SELECT DISTINCT target_id, hour FROM agg_hourly;
+     UPDATE schema_migrations SET version = 2;
+     ",
+)];
 
 #[cfg(test)]
 mod tests {
@@ -733,6 +791,96 @@ mod tests {
         let rows = rollup_hour(&observations);
         assert!(rows.iter().all(|row| row.timeouts == 0));
         assert_eq!(rows.len(), 2);
+    }
+
+    #[test]
+    fn a_rolled_hour_is_not_recomputed_from_partial_rounds() {
+        // Retention deletes rounds with a millisecond cutoff, which can fall
+        // inside an hour. The surviving half must not replace the aggregate
+        // that was already computed from the full hour.
+        let hour = 3_600_000_000;
+        let mut store = Store::open_in_memory().unwrap();
+        for i in 0..4 {
+            store
+                .insert_round(&completed(
+                    hour + i * 1_000,
+                    vec![
+                        hop(1, Some(addr([192, 168, 0, 1])), Some(1)),
+                        hop(2, Some(addr([1, 1, 1, 1])), Some(10)),
+                    ],
+                    vec![enrichment(None), enrichment(Some(13335))],
+                ))
+                .unwrap();
+        }
+        store
+            .maintain(hour + HOUR_MS + 1, Duration::from_secs(7 * 24 * 60 * 60))
+            .unwrap();
+        assert_eq!(store.hourly("1.1.1.1").unwrap()[0].samples, 4);
+
+        // Half the hour's rounds fall past the retention cutoff and are
+        // deleted; the next maintain must leave the aggregate alone.
+        store
+            .conn
+            .execute("DELETE FROM rounds WHERE completed_at < ?1", params![hour + 2_000])
+            .unwrap();
+        store
+            .maintain(hour + HOUR_MS + 2, Duration::from_secs(7 * 24 * 60 * 60))
+            .unwrap();
+        assert_eq!(
+            store.hourly("1.1.1.1").unwrap()[0].samples, 4,
+            "a rolled hour keeps its full-hour aggregate"
+        );
+    }
+
+    #[test]
+    fn migrates_a_version_one_database_and_backfills_markers() {
+        let path = std::env::temp_dir().join(format!("hoptic-migration-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER NOT NULL);
+                 INSERT INTO schema_migrations (version) VALUES (1);
+                 CREATE TABLE targets (
+                     id INTEGER PRIMARY KEY,
+                     host TEXT NOT NULL,
+                     protocol TEXT NOT NULL,
+                     port INTEGER NOT NULL,
+                     UNIQUE (host, protocol, port)
+                 );
+                 CREATE TABLE agg_hourly (
+                     target_id INTEGER NOT NULL REFERENCES targets(id),
+                     addr TEXT NOT NULL,
+                     hour INTEGER NOT NULL,
+                     samples INTEGER NOT NULL,
+                     timeouts INTEGER NOT NULL,
+                     p50_us INTEGER, p95_us INTEGER, p99_us INTEGER, jitter_us INTEGER,
+                     PRIMARY KEY (target_id, addr, hour)
+                 );
+                 INSERT INTO targets (id, host, protocol, port) VALUES (1, '1.1.1.1', 'icmp', 0);
+                 INSERT INTO agg_hourly (target_id, addr, hour, samples, timeouts)
+                     VALUES (1, '1.1.1.1', 3600000000, 3, 1);
+                 PRAGMA foreign_keys=ON;",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let version: i64 = store
+            .conn
+            .query_row("SELECT version FROM schema_migrations", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let marked: i64 = store
+            .conn
+            .query_row("SELECT hour FROM rolled_hours WHERE target_id = 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(marked, 3_600_000_000, "existing aggregates are marked as rolled");
+        drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 
     #[test]
