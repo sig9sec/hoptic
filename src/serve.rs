@@ -1,33 +1,46 @@
-//! Headless monitor: one probe thread per target, one writer thread for SQLite.
+//! Headless monitor: one probe thread per target, one writer thread for
+//! SQLite, and a loopback web UI that follows every stored round live.
 //!
 //! A trippy tracer cannot be cancelled mid-round, so each probe runs one round
 //! and then checks the stop flag. SIGHUP reloads the target list between
 //! rounds. A removed or changed target finishes the round it is in, and the
 //! replacement does not start until that thread has exited.
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::{Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context;
+use tokio::sync::broadcast;
 
 use crate::config::{Config, TargetConfig, TargetKey};
-use crate::enrich::Enricher;
+use crate::enrich::{Enricher, HopEnrichment};
+use crate::live::{LiveRound, LiveState, RING_ROUNDS, TargetInfo, WsOut};
 use crate::probe::{self, ProbeConfig, ProbeProtocol};
 use crate::resolve;
 use crate::store::{CompletedRound, Store};
 
-struct RoundReport {
-    host: String,
-    protocol: ProbeProtocol,
-    port: u16,
-    probed_addr: std::net::IpAddr,
-    completed_at: SystemTime,
-    duration: Duration,
-    round: crate::probe::RoundData,
+pub(crate) struct RoundReport {
+    pub(crate) host: String,
+    pub(crate) protocol: ProbeProtocol,
+    pub(crate) port: u16,
+    pub(crate) probed_addr: std::net::IpAddr,
+    pub(crate) completed_at: SystemTime,
+    pub(crate) duration: Duration,
+    pub(crate) round: crate::probe::RoundData,
+}
+
+/// Everything the writer thread is asked to do. The target list always
+/// precedes any rounds for it in the channel, so a round for a target the
+/// writer has never been told about is a removed target's last gasp.
+enum WriterMsg {
+    Round(RoundReport),
+    Targets(Vec<TargetInfo>),
 }
 
 struct Running {
@@ -58,14 +71,30 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stop))?;
     signal_hook::flag::register(signal_hook::consts::SIGHUP, Arc::clone(&reload))?;
 
+    let live = Arc::new(Mutex::new(LiveState::new()));
+    let (events, _) = broadcast::channel::<String>(256);
+    let server = spawn_web(&config.web.listen, Arc::clone(&live), events.clone())?;
+
     let (tx, rx) = mpsc::sync_channel(64);
     let writer_stop = Arc::clone(&stop);
     let city_path = config.city_db();
     let asn_path = config.asn_db();
     let retention = config.retention;
+    let writer_live = Arc::clone(&live);
     let writer = thread::Builder::new()
         .name("hoptic-store".to_string())
-        .spawn(move || writer_loop(rx, store, city_path, asn_path, retention, writer_stop))
+        .spawn(move || {
+            writer_loop(
+                rx,
+                store,
+                city_path,
+                asn_path,
+                retention,
+                writer_stop,
+                writer_live,
+                events,
+            )
+        })
         .context("spawn store thread")?;
 
     let mut supervisor = Supervisor {
@@ -75,6 +104,7 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
         global_stop: Arc::clone(&stop),
         running: Vec::new(),
     };
+    supervisor.announce_targets();
     supervisor.reconcile();
     tracing::info!("probing; SIGHUP reloads the target list, SIGINT stops");
 
@@ -96,11 +126,41 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
     tracing::info!("stopping; the round in progress will not be stored");
     supervisor.stop_all();
     drop(supervisor);
-    match writer.join() {
+    let result = match writer.join() {
         Ok(Ok(())) => Ok(()),
         Ok(Err(err)) => Err(err),
         Err(_) => anyhow::bail!("store thread panicked"),
-    }
+    };
+    server.abort();
+    result
+}
+
+/// Start the axum server on its own tokio runtime. The probe and writer
+/// threads stay plain OS threads; only the web layer is async.
+fn spawn_web(
+    listen: &std::net::SocketAddr,
+    live: Arc<Mutex<LiveState>>,
+    events: broadcast::Sender<String>,
+) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .context("start the web runtime")?;
+    let listener = runtime
+        .block_on(async { tokio::net::TcpListener::bind(listen).await })
+        .with_context(|| format!("bind {listen} for the web UI"))?;
+    let app = crate::web::router(crate::web::AppState { live, events });
+    let server = runtime.spawn(async move {
+        if let Err(err) = axum::serve(listener, app).await {
+            tracing::error!("web UI stopped: {err}");
+        }
+    });
+    // The runtime has to outlive this function; it only stops with the
+    // process. The server task is aborted explicitly at shutdown.
+    std::mem::forget(runtime);
+    tracing::info!(url = %format!("http://{listen}"), "web interface listening");
+    Ok(server)
 }
 
 fn refresh_geo(config: &Config) {
@@ -123,13 +183,16 @@ fn log_geo_files(config: &Config) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn writer_loop(
-    rx: Receiver<RoundReport>,
+    rx: Receiver<WriterMsg>,
     mut store: Store,
     city_path: std::path::PathBuf,
     asn_path: std::path::PathBuf,
     retention: Duration,
     stop: Arc<AtomicBool>,
+    live: Arc<Mutex<LiveState>>,
+    events: broadcast::Sender<String>,
 ) -> anyhow::Result<()> {
     let mut enricher = Enricher::open(&city_path, &asn_path);
     let mut last_maintain = Instant::now();
@@ -138,13 +201,13 @@ fn writer_loop(
     }
     loop {
         if stop.load(Ordering::Relaxed) {
-            while let Ok(report) = rx.try_recv() {
-                store_report(&mut store, &mut enricher, report);
+            while let Ok(msg) = rx.try_recv() {
+                apply_writer_msg(&mut store, &mut enricher, &live, &events, msg);
             }
             break;
         }
         match rx.recv_timeout(Duration::from_secs(1)) {
-            Ok(report) => store_report(&mut store, &mut enricher, report),
+            Ok(msg) => apply_writer_msg(&mut store, &mut enricher, &live, &events, msg),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
@@ -161,8 +224,52 @@ fn writer_loop(
     Ok(())
 }
 
-fn store_report(store: &mut Store, enricher: &mut Enricher, report: RoundReport) {
-    let enrichment = report
+fn apply_writer_msg(
+    store: &mut Store,
+    enricher: &mut Enricher,
+    live: &Arc<Mutex<LiveState>>,
+    events: &broadcast::Sender<String>,
+    msg: WriterMsg,
+) {
+    match msg {
+        WriterMsg::Round(report) => store_report(store, enricher, live, events, report),
+        WriterMsg::Targets(infos) => {
+            let added = lock_live(live).set_targets(infos.clone());
+            for id in &added {
+                let Some(info) = infos.iter().find(|info| &info.id == id) else {
+                    continue;
+                };
+                match store.recent_rounds(&info.host, &info.protocol, info.port, RING_ROUNDS) {
+                    Ok(rounds) => lock_live(live).attach_history(id, VecDeque::from(rounds)),
+                    Err(err) => {
+                        tracing::warn!(target = %info.host, "could not load history: {err}")
+                    }
+                }
+            }
+            publish(events, lock_live(live).snapshot_json());
+            tracing::info!(targets = infos.len(), "target list updated");
+        }
+    }
+}
+
+fn lock_live(live: &Arc<Mutex<LiveState>>) -> MutexGuard<'_, LiveState> {
+    live.lock().expect("live state poisoned")
+}
+
+/// Send one message to every connected browser. Failures just mean there
+/// are no browsers attached.
+fn publish(events: &broadcast::Sender<String>, json: String) {
+    let _ = events.send(json);
+}
+
+fn store_report(
+    store: &mut Store,
+    enricher: &mut Enricher,
+    live: &Arc<Mutex<LiveState>>,
+    events: &broadcast::Sender<String>,
+    report: RoundReport,
+) {
+    let enrichment: Vec<HopEnrichment> = report
         .round
         .hops
         .iter()
@@ -170,6 +277,8 @@ fn store_report(store: &mut Store, enricher: &mut Enricher, report: RoundReport)
         .collect();
     let hops = report.round.hops.len();
     let found = report.round.target_found;
+    let target_id = crate::live::identity(&report.host, report.protocol.as_str(), report.port);
+    let round = LiveRound::from_report(&report, &enrichment);
     let record = CompletedRound {
         host: report.host.clone(),
         protocol: report.protocol,
@@ -190,6 +299,11 @@ fn store_report(store: &mut Store, enricher: &mut Enricher, report: RoundReport)
         ),
         Err(err) => tracing::error!(target = %record.host, "insert failed: {err}"),
     }
+    lock_live(live).push_round(&target_id, round.clone());
+    let message = WsOut::Round { target_id, round };
+    if let Ok(json) = serde_json::to_string(&message) {
+        publish(events, json);
+    }
 }
 
 fn now_ms() -> i64 {
@@ -205,12 +319,27 @@ fn now_ms() -> i64 {
 struct Supervisor {
     config_path: std::path::PathBuf,
     config: Config,
-    tx: SyncSender<RoundReport>,
+    tx: SyncSender<WriterMsg>,
     global_stop: Arc<AtomicBool>,
     running: Vec<Running>,
 }
 
 impl Supervisor {
+    /// Tell the writer (and through it the UI) which targets exist. The
+    /// writer hydrates new targets from the database before any of their
+    /// rounds can arrive.
+    fn announce_targets(&self) {
+        let infos = self
+            .config
+            .targets
+            .iter()
+            .map(TargetInfo::from_config)
+            .collect();
+        if let Err(err) = self.tx.send(WriterMsg::Targets(infos)) {
+            tracing::error!("could not publish the target list: {err}");
+        }
+    }
+
     fn reload(&mut self) {
         tracing::info!("reloading config");
         match crate::config::load(&self.config_path) {
@@ -220,10 +349,16 @@ impl Supervisor {
     }
 
     fn apply(&mut self, config: Config) {
-        if config.data_dir != self.config.data_dir || config.retention != self.config.retention {
-            tracing::warn!("data_dir or retention change needs a restart; reloading targets only");
+        if config.data_dir != self.config.data_dir
+            || config.retention != self.config.retention
+            || config.web != self.config.web
+        {
+            tracing::warn!(
+                "data_dir, retention, or web change needs a restart; reloading targets only"
+            );
         }
         self.config.targets = config.targets;
+        self.announce_targets();
         self.reconcile();
     }
 
@@ -302,7 +437,7 @@ fn probe_loop(
     spec: TargetConfig,
     global_stop: Arc<AtomicBool>,
     local_stop: Arc<AtomicBool>,
-    tx: SyncSender<RoundReport>,
+    tx: SyncSender<WriterMsg>,
 ) {
     let mut last_addr = None;
     while !global_stop.load(Ordering::Relaxed) && !local_stop.load(Ordering::Relaxed) {
@@ -353,7 +488,7 @@ fn probe_loop(
                     duration: started.elapsed(),
                     round: round.clone(),
                 };
-                if tx.send(report).is_err() {
+                if tx.send(WriterMsg::Round(report)).is_err() {
                     failed_flag.store(true, Ordering::Relaxed);
                 }
             })
@@ -443,8 +578,12 @@ fn partition_targets<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::probe::ProbeProtocol;
+    use crate::config::TargetConfig;
+    use crate::live::{LiveState, TargetInfo};
+    use crate::probe::{HopSample, ProbeProtocol, RoundData, RoundReason};
     use crate::resolve::AddressFamily;
+    use crate::store::Store;
+    use std::net::{IpAddr, Ipv4Addr};
 
     fn key(host: &str, round_secs: u64) -> TargetKey {
         TargetKey {
@@ -457,6 +596,109 @@ mod tests {
             round_duration: Duration::from_secs(round_secs),
             read_timeout: None,
         }
+    }
+
+    fn target(host: &str) -> TargetConfig {
+        TargetConfig {
+            host: host.to_string(),
+            protocol: ProbeProtocol::Icmp,
+            port: 0,
+            family: AddressFamily::Auto,
+            first_ttl: 1,
+            max_ttl: 30,
+            round_duration: Duration::from_secs(30),
+            read_timeout: None,
+        }
+    }
+
+    fn report(host: &str, addr: [u8; 4], rtt_ms: u64) -> RoundReport {
+        RoundReport {
+            host: host.to_string(),
+            protocol: ProbeProtocol::Icmp,
+            port: 0,
+            probed_addr: IpAddr::V4(Ipv4Addr::from(addr)),
+            completed_at: SystemTime::now(),
+            duration: Duration::from_secs(30),
+            round: RoundData {
+                target_found: true,
+                reason: RoundReason::TargetFound,
+                hops: vec![
+                    HopSample {
+                        ttl: 1,
+                        addr: Some(IpAddr::V4(Ipv4Addr::from(addr))),
+                        rtt: Some(Duration::from_millis(rtt_ms)),
+                        destination: true,
+                        reply: Some(crate::probe::ReplyKind::EchoReply),
+                    },
+                    HopSample {
+                        ttl: 2,
+                        addr: None,
+                        rtt: None,
+                        destination: false,
+                        reply: None,
+                    },
+                ],
+            },
+        }
+    }
+
+    /// The whole writer pipeline without sockets: a target list message,
+    /// then a round. The round must land in the store, in the live ring,
+    /// and on the broadcast bus; a fresh live state must hydrate from the
+    /// store via the same message.
+    #[test]
+    fn writer_stores_rounds_feeds_the_live_view_and_hydrates() {
+        let mut store = Store::open_in_memory().unwrap();
+        let mut enricher = Enricher::empty();
+        let live = Arc::new(Mutex::new(LiveState::new()));
+        let (events, mut rx) = broadcast::channel::<String>(16);
+
+        let infos = vec![TargetInfo::from_config(&target("1.1.1.1"))];
+        apply_writer_msg(
+            &mut store,
+            &mut enricher,
+            &live,
+            &events,
+            WriterMsg::Targets(infos.clone()),
+        );
+        let snapshot = rx.try_recv().expect("target list is broadcast");
+        assert!(snapshot.contains("\"type\":\"snapshot\""), "{snapshot}");
+
+        apply_writer_msg(
+            &mut store,
+            &mut enricher,
+            &live,
+            &events,
+            WriterMsg::Round(report("1.1.1.1", [1, 1, 1, 1], 12)),
+        );
+        assert_eq!(store.round_count().unwrap(), 1);
+        let pushed = rx.try_recv().expect("round is broadcast");
+        assert!(pushed.contains("\"type\":\"round\""), "{pushed}");
+        assert!(pushed.contains("1.1.1.1"));
+        {
+            let WsOut::Snapshot { targets, .. } = live.lock().unwrap().snapshot() else {
+                panic!("expected snapshot");
+            };
+            assert_eq!(targets[0].rounds.len(), 1);
+            assert_eq!(targets[0].rounds[0].hops.len(), 2);
+            assert_eq!(targets[0].info.probed_addr.as_deref(), Some("1.1.1.1"));
+        }
+
+        // A restarted hoptic hydrates its live ring from the store through
+        // the same target list message.
+        let restarted = Arc::new(Mutex::new(LiveState::new()));
+        apply_writer_msg(
+            &mut store,
+            &mut enricher,
+            &restarted,
+            &events,
+            WriterMsg::Targets(infos),
+        );
+        let WsOut::Snapshot { targets, .. } = restarted.lock().unwrap().snapshot() else {
+            panic!("expected snapshot");
+        };
+        assert_eq!(targets[0].rounds.len(), 1, "history is hydrated");
+        assert_eq!(targets[0].rounds[0].hops[1].addr, None);
     }
 
     #[test]

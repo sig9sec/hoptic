@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>hoptic</title>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <div id="app">
+      <aside id="sidebar">
+        <header class="brand">
+          <span>hoptic</span>
+          <span id="conn-dot" class="dot" title="connecting"></span>
+        </header>
+        <nav id="target-list"></nav>
+        <footer class="sidebar-note">edit config.toml, then SIGHUP to reload</footer>
+      </aside>
+      <main id="main">
+        <header id="target-header"></header>
+        <section id="table-section">
+          <h2>hops</h2>
+          <div id="hop-table" class="table-wrap"></div>
+        </section>
+        <section id="heatmap-section">
+          <h2>recent rounds</h2>
+          <div id="heatmap-wrap"><canvas id="heat-canvas"></canvas></div>
+          <p class="legend">
+            green to red = round-trip time &nbsp;·&nbsp; blue = another address
+            answered &nbsp;·&nbsp; dark = no reply &nbsp;·&nbsp; empty = ttl
+            not probed
+          </p>
+        </section>
+      </main>
+    </div>
+    <div id="tooltip" hidden></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

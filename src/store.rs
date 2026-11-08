@@ -79,7 +79,7 @@ impl Store {
     }
 
     #[cfg(test)]
-    fn open_in_memory() -> anyhow::Result<Self> {
+    pub(crate) fn open_in_memory() -> anyhow::Result<Self> {
         let conn = Connection::open_in_memory()?;
         let store = Self { conn };
         store.configure()?;
@@ -91,6 +91,90 @@ impl Store {
         self.conn
             .query_row("SELECT COUNT(*) FROM rounds", [], |row| row.get(0))
             .context("count rounds")
+    }
+
+    /// The most recent rounds for a target identity, oldest first, with the
+    /// enrichment that was snapshotted onto each hop. Hydrates the live
+    /// view after a restart. An identity with no stored rounds is empty.
+    pub fn recent_rounds(
+        &self,
+        host: &str,
+        protocol: &str,
+        port: u16,
+        limit: usize,
+    ) -> anyhow::Result<Vec<crate::live::LiveRound>> {
+        let target_id: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM targets WHERE host = ?1 AND protocol = ?2 AND port = ?3",
+                params![host, protocol, port],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("find target")?;
+        let Some(target_id) = target_id else {
+            return Ok(Vec::new());
+        };
+        let mut ids_stmt = self
+            .conn
+            .prepare("SELECT id FROM rounds WHERE target_id = ?1 ORDER BY id DESC LIMIT ?2")?;
+        let ids: Vec<i64> = ids_stmt
+            .query_map(
+                params![target_id, i64::try_from(limit).unwrap_or(i64::MAX)],
+                |row| row.get(0),
+            )?
+            .collect::<Result<Vec<_>, _>>()
+            .context("load recent rounds")?;
+        drop(ids_stmt);
+
+        let mut rounds = self.conn.prepare(
+            "SELECT probed_addr, completed_at, duration_ms, reason
+             FROM rounds WHERE id = ?1",
+        )?;
+        let mut hops = self.conn.prepare(
+            "SELECT ttl, addr, reply_kind, destination, rtt_us,
+                    hostname, asn, asn_org, latitude, longitude, city, country
+             FROM hops WHERE round_id = ?1 ORDER BY ttl",
+        )?;
+        let mut result = Vec::with_capacity(ids.len());
+        for id in ids.iter().rev() {
+            let (probed_addr, completed_at, duration_ms, reason): (String, i64, i64, String) =
+                rounds
+                    .query_row(params![id], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                    })
+                    .context("load round header")?;
+            let hop_rows = hops
+                .query_map(params![id], |row| {
+                    let asn: Option<i64> = row.get(6)?;
+                    Ok(crate::live::LiveHop {
+                        ttl: row.get::<_, i64>(0)? as u8,
+                        addr: row.get(1)?,
+                        reply: row.get(2)?,
+                        destination: row.get::<_, i64>(3)? != 0,
+                        rtt_us: row.get(4)?,
+                        hostname: row.get(5)?,
+                        asn: asn.and_then(|asn| u32::try_from(asn).ok()),
+                        asn_org: row.get(7)?,
+                        latitude: row.get(8)?,
+                        longitude: row.get(9)?,
+                        city: row.get(10)?,
+                        country: row.get(11)?,
+                    })
+                })
+                .context("prepare hop read")?
+                .collect::<Result<Vec<_>, _>>()
+                .context("load hops")?;
+            result.push(crate::live::LiveRound {
+                completed_at_ms: completed_at,
+                duration_ms,
+                target_found: reason == "target_found",
+                reason,
+                probed_addr,
+                hops: hop_rows,
+            });
+        }
+        Ok(result)
     }
 
     #[cfg(test)]
@@ -821,13 +905,17 @@ mod tests {
         // deleted; the next maintain must leave the aggregate alone.
         store
             .conn
-            .execute("DELETE FROM rounds WHERE completed_at < ?1", params![hour + 2_000])
+            .execute(
+                "DELETE FROM rounds WHERE completed_at < ?1",
+                params![hour + 2_000],
+            )
             .unwrap();
         store
             .maintain(hour + HOUR_MS + 2, Duration::from_secs(7 * 24 * 60 * 60))
             .unwrap();
         assert_eq!(
-            store.hourly("1.1.1.1").unwrap()[0].samples, 4,
+            store.hourly("1.1.1.1").unwrap()[0].samples,
+            4,
             "a rolled hour keeps its full-hour aggregate"
         );
     }
@@ -867,20 +955,76 @@ mod tests {
         let store = Store::open(&path).unwrap();
         let version: i64 = store
             .conn
-            .query_row("SELECT version FROM schema_migrations", [], |row| row.get(0))
+            .query_row("SELECT version FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
         let marked: i64 = store
             .conn
-            .query_row("SELECT hour FROM rolled_hours WHERE target_id = 1", [], |row| {
-                row.get(0)
-            })
+            .query_row(
+                "SELECT hour FROM rolled_hours WHERE target_id = 1",
+                [],
+                |row| row.get(0),
+            )
             .unwrap();
-        assert_eq!(marked, 3_600_000_000, "existing aggregates are marked as rolled");
+        assert_eq!(
+            marked, 3_600_000_000,
+            "existing aggregates are marked as rolled"
+        );
         drop(store);
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
+    }
+
+    #[test]
+    fn recent_rounds_hydrates_oldest_first_with_snapshotted_enrichment() {
+        let mut store = Store::open_in_memory().unwrap();
+        for i in 0..3 {
+            store
+                .insert_round(&completed(
+                    1_700_000_000_000 + i * 30_000,
+                    vec![
+                        hop(1, Some(addr([192, 168, 0, 1])), Some(1 + i as u64)),
+                        hop(2, Some(addr([1, 1, 1, 1])), Some(10)),
+                        hop(3, None, None),
+                    ],
+                    vec![
+                        HopEnrichment {
+                            hostname: Some("gw".to_string()),
+                            ..HopEnrichment::default()
+                        },
+                        enrichment(Some(13335)),
+                        enrichment(None),
+                    ],
+                ))
+                .unwrap();
+        }
+        let rounds = store.recent_rounds("1.1.1.1", "icmp", 0, 2).unwrap();
+        assert_eq!(rounds.len(), 2, "limit applies");
+        assert_eq!(
+            rounds[0].hops[0].rtt_us,
+            Some(2_000),
+            "oldest of the two first"
+        );
+        assert_eq!(rounds[1].hops[0].rtt_us, Some(3_000));
+        assert_eq!(rounds[0].probed_addr, "1.1.1.1");
+        assert_eq!(rounds[0].reason, "target_found");
+        assert!(rounds[0].target_found);
+        assert_eq!(rounds[0].hops[0].hostname.as_deref(), Some("gw"));
+        assert_eq!(rounds[0].hops[1].asn, Some(13335));
+        assert_eq!(
+            rounds[0].hops[2].addr, None,
+            "timeout survives the round trip"
+        );
+        assert!(
+            store
+                .recent_rounds("9.9.9.9", "icmp", 0, 5)
+                .unwrap()
+                .is_empty(),
+            "unknown identity hydrates empty"
+        );
     }
 
     #[test]

@@ -57,7 +57,7 @@ impl Enricher {
 
     /// An enricher with no databases and no reverse DNS, for tests.
     #[cfg(test)]
-    fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         Self {
             city: None,
             asn: None,

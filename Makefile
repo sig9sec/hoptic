@@ -1,7 +1,8 @@
 BIN := target/release/hoptic
 DEBUG_BIN := target/debug/hoptic
+FRONTEND := frontend
 
-.PHONY: all build release setcap setcap-debug check test fmt clippy clean
+.PHONY: all build release setcap setcap-debug check test fmt clippy clean frontend frontend-dev frontend-check
 
 all: build
 
@@ -10,6 +11,21 @@ build:
 
 release:
 	cargo build --release
+
+# Build the web UI into frontend/dist, where rust-embed picks it up. In
+# debug builds rust-embed reads the files at runtime, so rebuilding the UI
+# does not require rebuilding hoptic. vite empties dist/ on every build, so
+# the .gitkeep that lets a fresh clone compile is recreated afterwards.
+frontend:
+	cd $(FRONTEND) && npm ci && npm run build && touch dist/.gitkeep
+
+# Serve the UI from Vite with the backend proxied to 127.0.0.1:7700; for
+# iterating on the UI without touching Rust.
+frontend-dev:
+	cd $(FRONTEND) && npm run dev
+
+frontend-check:
+	cd $(FRONTEND) && npm run check
 
 # Grant CAP_NET_RAW to the binary so it can send raw probes without root.
 # Must be re-run after every rebuild: a rebuild writes a new file and the

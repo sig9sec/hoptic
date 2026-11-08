@@ -39,19 +39,23 @@ Design principles:
 ## Architecture
 
 ```
-hoptic (single binary, tokio runtime)
+hoptic (single binary)
 ├── probe        one trippy-core Tracer thread per target; rounds -> mpsc
 ├── enrich       rdns (system resolver), ASN + geo (maxminddb), cached
 ├── store        SQLite writer (WAL, batched inserts), queries for the API
+├── live         ring buffer of the last N rounds per target (the live view)
 ├── analyze      baselines, route-change detection, loss classification
-└── web          axum: REST for history + /ws for live push
+└── web          axum (own tokio runtime): /api/targets + /ws live push
     └── UI       Vite/TS SPA embedded via rust-embed
 ```
 
-Data flow: `probe -> mpsc -> {aggregate (memory), store (disk), analyze (events)}`
-and `analyze/UI <- WebSocket broadcast`. One writer thread owns SQLite; the
-aggregator keeps a ring buffer of the last N rounds per target for instant
-live views without hitting the database.
+Data flow: `probe -> mpsc -> {live (memory), store (disk), analyze (events)}`
+and `live/analyze/UI <- WebSocket broadcast`. One writer thread owns SQLite
+and is the only producer for the live view and the broadcast bus; probes stay
+plain OS threads, and only the web layer runs on tokio. The live ring (90
+rounds per target) is hydrated from the database when the target list is
+set, so a browser connecting right after a hoptic restart still sees the
+recent past.
 
 ### Probe layer
 
@@ -160,36 +164,48 @@ live views without hitting the database.
 
 ### Web API
 
-REST (localhost):
+The UI is served from the same binary (loopback only, default
+`127.0.0.1:7700`, configured by `[web] listen`; the address must be
+loopback because the UI has no authentication).
 
-- `GET /api/targets` - targets with live status and current path summary
-- `GET /api/targets/:id/rounds?since=` - history for replay
-- `GET /api/targets/:id/hopseries?addr=&window=` - per-hop time series, keyed
-  by hop IP (TTL is a position, not an identity)
-- `GET /api/targets/:id/events`, `GET /api/events` - event history
-- `POST /api/probe` - run an ad-hoc single-shot trace to any host, results
-  streamed on the same WebSocket
+- `GET /` and any static path - the embedded Vite build (rust-embed). In
+  debug builds the files are read from `frontend/dist` at runtime, so UI
+  iteration does not rebuild hoptic.
+- `GET /api/targets` - the full live snapshot as JSON (same payload the
+  WebSocket sends on connect).
+- `GET /ws` - WebSocket. Messages are JSON, tagged with `type`:
+  - `snapshot` - every target with its ring of recent rounds. Sent on
+    connect, when a client falls behind (broadcast lag), and whenever the
+    target list changes (SIGHUP).
+  - `round` - one stored round for a known target, enrichment included.
 
-`GET /ws` broadcasts JSON messages: `round` (live hop data), `event`,
-`probe_result`. Config is read-only in the UI for v1: edit TOML, then SIGHUP
-to reload.
+Later milestones add REST history endpoints (`rounds?since=`,
+`hopseries?addr=`, `events`) for replay and analysis views, and `POST
+/api/probe` for ad-hoc traces. Config stays read-only in the UI for v1:
+edit TOML, then SIGHUP to reload.
 
 ### Frontend (single page, tabs per view)
 
-- Map view: MapLibre GL + deck.gl (`@deck.gl/maplibre`) ArcLayer, over a
-  local PMTiles extract rather than a public tile CDN. A coarse world file is
-  enough: router geolocation is city-level, and a CDN would break the
+- Sidebar: target list with health chips (destination reached, partial
+  path, no path) and per-target live hop table plus heatmap. `npm run dev`
+  inside `frontend/` proxies `/api` and `/ws` to hoptic for iteration.
+- Table view: MTR-style live hop table (ttl, addr, hostname, ASN, loss%,
+  last/avg/best RTT, jitter) computed client-side from the live ring, with
+  per-hop heatmap timeline of recent rounds (canvas grid: color = RTT,
+  dark = no reply, blue = another address answered at that ttl, empty =
+  ttl not probed; one column per round, newest on the right, rows follow
+  the current path).
+- Map view (M3): MapLibre GL + deck.gl (`@deck.gl/maplibre`) ArcLayer, over
+  a local PMTiles extract rather than a public tile CDN. A coarse world file
+  is enough: router geolocation is city-level, and a CDN would break the
   "one binary plus local data" shape. One arc per consecutive located hop
   pair, colored by per-hop latency (green to yellow to red by deviation from
   baseline), animated flow. Two hops that geolocate to the same point stack
   their labels and do not draw a zero-length arc. Unlocated or silent hops
   render as dashed "unknown segment" lines. ASN labels on nodes. Clicking a
   hop syncs with the table and charts.
-- Table view: MTR-style live hop table (ttl, addr, hostname, ASN, loss%,
-  last/avg/best RTT, jitter) with per-hop heatmap timeline of recent rounds
-  (uPlot or canvas grid: color = RTT, gray = loss, dark = no reply).
-- Event feed: chronological anomalies with severity, plus a route-change
-  history strip (timeline of distinct paths).
+- Event feed (M4): chronological anomalies with severity, plus a
+  route-change history strip (timeline of distinct paths).
 
 ## Repository layout
 
@@ -202,13 +218,14 @@ hoptic/
 │   ├── main.rs           CLI (clap): serve | trace <host> | update-geo
 │   ├── config.rs
 │   ├── probe.rs          trippy-core adapter
-│   ├── serve.rs          per-target supervisor and headless serve
+│   ├── serve.rs          per-target supervisor, writer thread, headless serve
 │   ├── enrich.rs         rdns + mmdb + cache
 │   ├── geo.rs            GeoLite2 download
 │   ├── store.rs          schema, migrations, writer, retention
+│   ├── live.rs           live ring buffers + WebSocket message types
 │   ├── analyze.rs        baselines, route hashes, event emitters
-│   └── web/              axum router, REST, WebSocket broadcast
-└── frontend/             Vite + TypeScript SPA
+│   └── web.rs            axum router, embedded assets, WebSocket broadcast
+└── frontend/             Vite + TypeScript SPA (build output embedded)
 ```
 
 `hoptic trace <host>` is a permanent debug subcommand: it prints rounds to
@@ -257,6 +274,16 @@ Each milestone ends with something runnable and manually verifiable.
 - On reload, the UI reconstructs the recent past from the DB.
 - Done when: it works as a better-MTR dashboard in two browser tabs at once,
   updating live every round.
+- Status (2026-11-08): code complete. The web layer runs on its own
+  single-worker tokio runtime; probes and the writer remain OS threads. The
+  writer thread enriches and stores each round, appends it to the live ring
+  (90 rounds per target, hydrated from SQLite whenever the target list is
+  set), and publishes it once on a broadcast bus that every browser
+  subscribes to. The UI (sidebar with health chips, MTR-style table, canvas
+  heatmap) is a no-framework Vite/TS app; `make frontend` builds it into
+  `frontend/dist` where rust-embed picks it up (at runtime in debug builds).
+  Unit tests cover the writer pipeline (store + ring + broadcast +
+  hydration) and the router; the live two-tab check still needs a run.
 
 ### M3 - the map
 - MapLibre + deck.gl over a local PMTiles basemap. Arcs per hop pair, latency

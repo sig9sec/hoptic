@@ -8,20 +8,28 @@ description = "Linux network path monitor and visualizer"
 
 [dependencies]
 anyhow = "1.0.104"
+axum = { version = "0.8", features = ["ws"] }
 base64 = "0.23.1"
 clap = { version = "4.6.7", features = ["derive"] }
 dns-lookup = "4.0.2"
 flate2 = "1.1.10"
+futures-util = { version = "0.3.31", default-features = false, features = ["std"] }
 maxminddb = "0.32.0"
 rusqlite = { version = "0.41.1", features = ["bundled"] }
+rust-embed = "8.7.2"
 serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.145"
 sha2 = "0.11.1"
 signal-hook = "0.4.6"
 tar = "0.4.46"
 thiserror = "2.0.21"
+tokio = { version = "1.47.1", features = ["rt-multi-thread", "net", "sync", "macros"] }
 toml = "1.2.0"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 trippy-core = "=0.13.0"
 trippy-privilege = "=0.13.0"
 ureq = { version = "3.5.1", features = ["platform-verifier"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
