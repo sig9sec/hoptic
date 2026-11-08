@@ -274,7 +274,7 @@ Each milestone ends with something runnable and manually verifiable.
 - On reload, the UI reconstructs the recent past from the DB.
 - Done when: it works as a better-MTR dashboard in two browser tabs at once,
   updating live every round.
-- Status (2026-11-08): code complete. The web layer runs on its own
+- Status (2026-11-08): done and verified live. The web layer runs on its own
   single-worker tokio runtime; probes and the writer remain OS threads. The
   writer thread enriches and stores each round, appends it to the live ring
   (90 rounds per target, hydrated from SQLite whenever the target list is
@@ -282,8 +282,11 @@ Each milestone ends with something runnable and manually verifiable.
   subscribes to. The UI (sidebar with health chips, MTR-style table, canvas
   heatmap) is a no-framework Vite/TS app; `make frontend` builds it into
   `frontend/dist` where rust-embed picks it up (at runtime in debug builds).
-  Unit tests cover the writer pipeline (store + ring + broadcast +
-  hydration) and the router; the live two-tab check still needs a run.
+  Verified: hydration from a pre-M2 database, live rounds over two browser
+  tabs at once with independent selections, target switching, SIGHUP
+  target-list broadcast, static assets, and heatmap rendering. Unit tests
+  cover the writer pipeline (store + ring + broadcast + hydration) and the
+  router.
 
 ### M3 - the map
 - MapLibre + deck.gl over a local PMTiles basemap. Arcs per hop pair, latency
