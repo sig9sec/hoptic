@@ -30,10 +30,18 @@ pub struct AppState {
 #[folder = "frontend/dist"]
 struct Assets;
 
+/// The coarse world basemap, vendored into the repo (see
+/// assets/basemap/README.md). The PMTiles client reads it with HTTP
+/// range requests, so the handler answers 206 slices.
+#[derive(RustEmbed)]
+#[folder = "assets/basemap"]
+struct Basemap;
+
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/api/targets", get(api_targets))
+        .route("/basemap/world.pmtiles", get(basemap))
         .route("/ws", get(ws_upgrade))
         .fallback(static_file)
         .with_state(state)
@@ -47,6 +55,74 @@ async fn index() -> Response {
             "the UI is not built; run `make frontend` and restart hoptic".as_bytes(),
         ),
     }
+}
+
+/// Serve the embedded basemap. `Range: bytes=a-b` is answered with 206 and
+/// a single slice, which is all the PMTiles client uses. Unsupported range
+/// forms fall back to the full body, which is valid HTTP.
+async fn basemap(request: Request<Body>) -> Response {
+    let Some(file) = Basemap::get("world.pmtiles") else {
+        return (StatusCode::NOT_FOUND, "no basemap in this build").into_response();
+    };
+    let data = file.data;
+    let total = data.len();
+    let mut response = Response::new(Body::from(data.clone()));
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        "application/octet-stream".parse().unwrap(),
+    );
+    headers.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+    headers.insert(
+        header::CACHE_CONTROL,
+        "public, max-age=86400".parse().unwrap(),
+    );
+    let range = request
+        .headers()
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_byte_range);
+    let Some((start, end)) = range.map(|(start, end)| (start, end.min(total - 1))) else {
+        return response;
+    };
+    if start >= total {
+        let mut unsatisfiable = Response::new(Body::empty());
+        *unsatisfiable.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+        unsatisfiable.headers_mut().insert(
+            header::CONTENT_RANGE,
+            format!("bytes */{total}").parse().unwrap(),
+        );
+        return unsatisfiable;
+    }
+    *response.body_mut() = Body::from(data[start..=end].to_vec());
+    *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_RANGE,
+        format!("bytes {start}-{end}/{total}").parse().unwrap(),
+    );
+    headers.insert(
+        header::CONTENT_LENGTH,
+        format!("{}", end - start + 1).parse().unwrap(),
+    );
+    response
+}
+
+/// Parse `bytes=a-b` or `bytes=a-`. Returns `None` for anything else.
+fn parse_byte_range(value: &str) -> Option<(usize, usize)> {
+    let spec = value.trim().strip_prefix("bytes=")?;
+    let (start, end) = spec.split_once('-')?;
+    if start.is_empty() {
+        // Suffix ranges (last N bytes) are not used by the PMTiles client.
+        return None;
+    }
+    let start: usize = start.parse().ok()?;
+    let end: usize = if end.is_empty() {
+        usize::MAX
+    } else {
+        end.parse().ok()?
+    };
+    (end >= start).then_some((start, end))
 }
 
 /// Any other path is looked up in the embedded build output: Vite's
@@ -250,6 +326,78 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn basemap_serves_range_slices_for_pmtiles_reads() {
+        let request = |range: Option<&str>| {
+            let mut builder = Request::builder().uri("/basemap/world.pmtiles");
+            if let Some(range) = range {
+                builder = builder.header("range", range);
+            }
+            builder.body(Body::empty()).unwrap()
+        };
+        let app = || {
+            router(AppState {
+                live: Arc::new(Mutex::new(LiveState::new())),
+                events: broadcast::channel(8).0,
+            })
+        };
+
+        // A full read answers 200 with the total length.
+        let response = app().oneshot(request(None)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let total = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .len();
+
+        // A slice answers 206 with exactly the requested bytes.
+        let response = app().oneshot(request(Some("bytes=0-99"))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok()),
+            Some(&*format!("bytes 0-99/{total}"))
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(bytes.len(), 100);
+
+        // An open-ended range clamps to the end of the file.
+        let response = app()
+            .oneshot(request(Some(&format!("bytes={}-", total - 10))))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(bytes.len(), 10);
+
+        // A start past the end is refused, suffix ranges are ignored
+        // (the full body is a valid answer).
+        let response = app()
+            .oneshot(request(Some(&format!("bytes={}-", total + 1))))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        let response = app().oneshot(request(Some("bytes=-50"))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn byte_range_parsing_rejects_unsupported_forms() {
+        assert_eq!(parse_byte_range("bytes=0-99"), Some((0, 99)));
+        assert_eq!(parse_byte_range("bytes=512-"), Some((512, usize::MAX)));
+        assert_eq!(parse_byte_range("bytes=100-50"), None);
+        assert_eq!(parse_byte_range("bytes=-50"), None);
+        assert_eq!(parse_byte_range("bytes=abc-def"), None);
+        assert_eq!(parse_byte_range("items=0-99"), None);
+        assert_eq!(parse_byte_range("bytes=0-99,200-300"), None);
     }
 
     #[test]
