@@ -189,12 +189,13 @@ edit TOML, then SIGHUP to reload.
 - Sidebar: target list with health chips (destination reached, partial
   path, no path) and per-target live hop table plus heatmap. `npm run dev`
   inside `frontend/` proxies `/api` and `/ws` to hoptic for iteration.
-- Table view: MTR-style live hop table (ttl, addr, hostname, ASN, loss%,
-  last/avg/best RTT, jitter) computed client-side from the live ring, with
-  per-hop heatmap timeline of recent rounds (canvas grid: color = RTT,
-  dark = no reply, blue = another address answered at that ttl, empty =
-  ttl not probed; one column per round, newest on the right, rows follow
-  the current path).
+- Table view: MTR-style live hop table (ttl, addr, hostname, ASN, country
+  flag + code, loss%, last/avg/best RTT, jitter) computed client-side from
+  the live ring, with per-hop heatmap timeline of recent rounds (canvas
+  grid: color = RTT, dark = no reply, blue = another address answered at
+  that ttl, empty = ttl not probed; one column per round, newest on the
+  right, rows follow the current path). Flags are vendored flag-icons
+  SVGs loaded per ISO code.
 - Map view (M3): MapLibre GL over a coarse world basemap vendored into the
   repo (3.8MB PMTiles from `maplibre/demotiles`, Natural Earth data; see
   `assets/basemap/README.md`), served by hoptic at `/basemap/world.pmtiles`

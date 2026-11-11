@@ -21,20 +21,27 @@ export interface RowStats {
   hostname: string | null;
   asn: number | null;
   asnOrg: string | null;
+  country: string | null;
+  city: string | null;
   destination: boolean;
 }
 
 export function hopStats(rounds: Round[]): RowStats[] {
-  const byTtl = new Map<number, {
-    sent: number;
-    recv: number;
-    rtts: number[];
-    addrs: Map<string, number>;
-    hostname: string | null;
-    asn: number | null;
-    asnOrg: string | null;
-    destination: boolean;
-  }>();
+  const byTtl = new Map<
+    number,
+    {
+      sent: number;
+      recv: number;
+      rtts: number[];
+      addrs: Map<string, number>;
+      hostname: string | null;
+      asn: number | null;
+      asnOrg: string | null;
+      country: string | null;
+      city: string | null;
+      destination: boolean;
+    }
+  >();
 
   for (const round of rounds) {
     for (const hop of round.hops) {
@@ -48,6 +55,8 @@ export function hopStats(rounds: Round[]): RowStats[] {
           hostname: null,
           asn: null,
           asnOrg: null,
+          country: null,
+          city: null,
           destination: false,
         };
         byTtl.set(hop.ttl, row);
@@ -55,6 +64,10 @@ export function hopStats(rounds: Round[]): RowStats[] {
       row.sent += 1;
       row.destination = hop.destination;
       if (hop.addr !== null && hop.hostname !== null) row.hostname = hop.hostname;
+      if (hop.addr !== null && hop.country !== null) {
+        row.country = hop.country;
+        row.city = hop.city;
+      }
       if (hop.addr !== null && hop.asn !== null) {
         row.asn = hop.asn;
         row.asnOrg = hop.asn_org;
@@ -101,6 +114,8 @@ export function hopStats(rounds: Round[]): RowStats[] {
       hostname: row.hostname,
       asn: row.asn,
       asnOrg: row.asnOrg,
+      country: row.country,
+      city: row.city,
       destination: row.destination,
     });
   }
@@ -118,7 +133,7 @@ export function renderTable(container: HTMLElement, rounds: Round[]): void {
   table.innerHTML = `
     <thead>
       <tr>
-        <th>ttl</th><th>address</th><th>hostname</th><th>asn</th>
+        <th>ttl</th><th>address</th><th>hostname</th><th>asn</th><th>geo</th>
         <th>loss</th><th>sent</th><th>recv</th><th>last</th><th>avg</th>
         <th>best</th><th>worst</th><th>jitter</th><th>stdev</th>
       </tr>
@@ -144,30 +159,61 @@ function renderRow(row: RowStats): HTMLTableRowElement {
         ? row.addrs[0].addr
         : `${row.addrs[0].addr} (+${row.addrs.length - 1})`;
   const asn = row.asn !== null ? `AS${row.asn}` : "";
-  const cells = [
-    String(row.ttl),
-    addr,
-    row.hostname ?? "",
-    asn,
-    `${row.lossPct.toFixed(1)}%`,
-    String(row.sent),
-    String(row.recv),
-    fmtMs(row.lastMs),
-    fmtMs(row.avgMs),
-    fmtMs(row.bestMs),
-    fmtMs(row.worstMs),
-    fmtMs(row.jitterMs),
-    fmtMs(row.stdevMs),
+  const cells: Array<{ text: string; node?: Node; title?: string; loss?: boolean }> = [
+    { text: String(row.ttl) },
+    { text: addr, title: row.addrs.map((item) => item.addr).join("\n") },
+    { text: row.hostname ?? "" },
+    { text: asn, title: row.asnOrg ?? undefined },
+    geoCell(row),
+    { text: `${row.lossPct.toFixed(1)}%`, loss: row.lossPct > 0 },
+    { text: String(row.sent) },
+    { text: String(row.recv) },
+    { text: fmtMs(row.lastMs) },
+    { text: fmtMs(row.avgMs) },
+    { text: fmtMs(row.bestMs) },
+    { text: fmtMs(row.worstMs) },
+    { text: fmtMs(row.jitterMs) },
+    { text: fmtMs(row.stdevMs) },
   ];
-  cells.forEach((text, index) => {
+  for (const cell of cells) {
     const td = document.createElement("td");
-    td.textContent = text;
-    if (index === 4 && row.lossPct > 0) td.classList.add("loss");
-    if (index === 1) td.title = row.addrs.map((item) => item.addr).join("\n");
-    if (index === 3 && row.asnOrg) td.title = row.asnOrg;
+    if (cell.node) td.appendChild(cell.node);
+    td.appendChild(document.createTextNode(cell.text));
+    if (cell.title) td.title = cell.title;
+    if (cell.loss) td.classList.add("loss");
     tr.appendChild(td);
-  });
+  }
   return tr;
+}
+
+/** The geo cell: a flag image from the ISO code, the code itself, and the
+ * country name (plus city) as the tooltip. */
+function geoCell(row: RowStats): { text: string; node?: Node; title?: string } {
+  if (!row.country) return { text: "" };
+  const img = document.createElement("img");
+  img.className = "flag";
+  img.src = `/flags/${row.country.toLowerCase()}.svg`;
+  img.alt = row.country;
+  img.decoding = "async";
+  img.addEventListener("error", () => img.remove());
+  const place = [regionName(row.country), row.city].filter(Boolean).join(" - ");
+  return { text: ` ${row.country}`, node: img, title: place || undefined };
+}
+
+let regionNames: Intl.DisplayNames | undefined;
+function regionName(code: string): string {
+  regionNames ??= (() => {
+    try {
+      return new Intl.DisplayNames(undefined, { type: "region" });
+    } catch {
+      return undefined;
+    }
+  })();
+  try {
+    return regionNames?.of(code) ?? code;
+  } catch {
+    return code;
+  }
 }
 
 function fmtMs(value: number | null): string {
