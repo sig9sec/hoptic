@@ -19,6 +19,10 @@
       </aside>
       <main id="main">
         <header id="target-header"></header>
+        <nav id="view-switch" hidden>
+          <button type="button" data-view="table">table</button>
+          <button type="button" data-view="map">map</button>
+        </nav>
         <section id="table-section">
           <h2>hops</h2>
           <div id="hop-table" class="table-wrap"></div>
@@ -30,6 +34,14 @@
             green to red = round-trip time &nbsp;·&nbsp; blue = another address
             answered &nbsp;·&nbsp; dark = no reply &nbsp;·&nbsp; empty = ttl
             not probed
+          </p>
+        </section>
+        <section id="map-section" hidden>
+          <p class="legend">
+            solid arcs = measured segments, colored by latency &nbsp;·&nbsp;
+            dashed = silent or unlocated hops in between &nbsp;·&nbsp; hollow
+            nodes = placement fails the speed-of-light check &nbsp;·&nbsp;
+            click a hop to highlight its table row
           </p>
         </section>
       </main>

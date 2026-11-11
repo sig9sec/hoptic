@@ -195,15 +195,23 @@ edit TOML, then SIGHUP to reload.
   dark = no reply, blue = another address answered at that ttl, empty =
   ttl not probed; one column per round, newest on the right, rows follow
   the current path).
-- Map view (M3): MapLibre GL + deck.gl (`@deck.gl/maplibre`) ArcLayer, over
-  a local PMTiles extract rather than a public tile CDN. A coarse world file
-  is enough: router geolocation is city-level, and a CDN would break the
-  "one binary plus local data" shape. One arc per consecutive located hop
-  pair, colored by per-hop latency (green to yellow to red by deviation from
-  baseline), animated flow. Two hops that geolocate to the same point stack
-  their labels and do not draw a zero-length arc. Unlocated or silent hops
-  render as dashed "unknown segment" lines. ASN labels on nodes. Clicking a
-  hop syncs with the table and charts.
+- Map view (M3): MapLibre GL over a coarse world basemap vendored into the
+  repo (3.8MB PMTiles from `maplibre/demotiles`, Natural Earth data; see
+  `assets/basemap/README.md`), served by hoptic at `/basemap/world.pmtiles`
+  with HTTP range support - no public tile CDN, keeping the "one binary plus
+  local data" shape. The path draws as deck.gl layers over the map: one arc
+  per consecutive located hop pair colored by per-hop latency (the same
+  green-to-red scale as the heatmap); a pair that spans silent or
+  unlocated hops draws a dashed gray segment instead, so an unknown stretch
+  never looks like a measured link; ASN/org labels on nodes; colocated hops
+  stack labels and draw no zero-length arc; a pulse travels the current
+  path; clicking a hop highlights its table row and vice versa; the view
+  switches lazily (deck.gl and maplibre load on first open). Hop placements
+  are sanity-checked against the speed of light (rtt below half the fiber
+  minimum for the claimed distance): suspect hops render hollow and their
+  segments gray, rather than drawing absurd geometry. Known limits
+  documented in the view: the reverse path is invisible, and per-hop RTT
+  deltas across asymmetric routes are not link latencies.
 - Event feed (M4): chronological anomalies with severity, plus a
   route-change history strip (timeline of distinct paths).
 
@@ -294,6 +302,16 @@ Each milestone ends with something runnable and manually verifiable.
   arcs for colocated hops, map/table cross-linking.
 - Done when: route changes are visibly followed live and the UI stays smooth
   on the author's machine with all targets active.
+- Status (2026-11-11): done and verified in a browser. The basemap is a
+  3.8MB world PMTiles vendored from maplibre/demotiles (committed under
+  `assets/basemap/`), served by hoptic with 206 range replies; the UI reads
+  it with the pmtiles client protocol. maplibre v6 needs its separate
+  worker file next to the bundle, which the Vite config emits and `map.ts`
+  points at with `setWorkerUrl`. Verified: tiles load over range requests,
+  country fills/boundaries render, deck arcs and dashed unknown segments
+  draw in the same palette as the heatmap, live rounds redraw the path with
+  the map open, and the console is clean. The map module is a lazy chunk,
+  so the dashboard loads before deck.gl/maplibre (~550KB gzipped) arrive.
 
 ### M4 - analysis
 - EWMA + MAD baselines, k-consecutive-round alerting, route hashes with

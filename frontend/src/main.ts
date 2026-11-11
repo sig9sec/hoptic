@@ -1,7 +1,9 @@
-// Entry point: renders the sidebar, the hop table, and the heatmap from
-// the shared store, and re-renders when a WebSocket message changes it.
+// Entry point: renders the sidebar, the hop table, the heatmap, and the
+// map view from the shared store, and re-renders when a WebSocket message
+// changes it.
 
 import { renderHeatmap } from "./heatmap";
+import type { MapHandle } from "./map";
 import { ClientTarget, connect, store } from "./state";
 import { renderTable } from "./table";
 import { Round } from "./types";
@@ -12,6 +14,80 @@ const hopTable = document.getElementById("hop-table") as HTMLElement;
 const heatCanvas = document.getElementById("heat-canvas") as HTMLCanvasElement;
 const tooltip = document.getElementById("tooltip") as HTMLElement;
 const connDot = document.getElementById("conn-dot") as HTMLElement;
+const viewSwitch = document.getElementById("view-switch") as HTMLElement;
+const tableSection = document.getElementById("table-section") as HTMLElement;
+const heatmapSection = document.getElementById("heatmap-section") as HTMLElement;
+const mapSection = document.getElementById("map-section") as HTMLElement;
+
+type View = "table" | "map";
+let view: View = "table";
+let mapHandle: MapHandle | null = null;
+let highlightedTtl: number | null = null;
+
+async function ensureMap(): Promise<MapHandle> {
+  if (!mapHandle) {
+    // deck.gl and maplibre are heavy; they load only when the map view is
+    // first opened.
+    const { createMap } = await import("./map");
+    mapHandle = createMap({
+      onHover: (text, x, y) => {
+        if (text === null) {
+          tooltip.hidden = true;
+          return;
+        }
+        tooltip.textContent = text;
+        tooltip.style.left = `${x + 12}px`;
+        tooltip.style.top = `${y + 12}px`;
+        tooltip.hidden = false;
+      },
+      onHopClick: (ttl) => {
+        highlightedTtl = ttl;
+        applyRowHighlight();
+        mapHandle?.highlight(ttl);
+      },
+    });
+    mapSection.appendChild(mapHandle.el);
+  }
+  return mapHandle;
+}
+
+async function switchView(next: View): Promise<void> {
+  view = next;
+  for (const button of viewSwitch.querySelectorAll("button")) {
+    button.classList.toggle("selected", button.dataset.view === view);
+  }
+  tableSection.hidden = view !== "table";
+  heatmapSection.hidden = view !== "table";
+  mapSection.hidden = view !== "map";
+  if (view === "map") {
+    const map = await ensureMap();
+    map.setVisible(true);
+    const target = store.selectedTarget();
+    if (target) map.setPath(target.id, target.rounds);
+  } else {
+    mapHandle?.setVisible(false);
+  }
+}
+
+function applyRowHighlight(): void {
+  for (const row of hopTable.querySelectorAll("tr[data-ttl]")) {
+    const ttl = Number(row.getAttribute("data-ttl"));
+    const selected = ttl === highlightedTtl;
+    row.classList.toggle("highlighted", selected);
+    if (selected) row.scrollIntoView({ block: "nearest" });
+  }
+}
+
+function hookRowClicks(): void {
+  for (const row of hopTable.querySelectorAll("tr[data-ttl]")) {
+    row.addEventListener("click", () => {
+      const ttl = Number(row.getAttribute("data-ttl"));
+      highlightedTtl = ttl === highlightedTtl ? null : ttl;
+      applyRowHighlight();
+      if (view === "map") mapHandle?.highlight(highlightedTtl);
+    });
+  }
+}
 
 function render(): void {
   renderSidebar();
@@ -57,6 +133,7 @@ function health(target: ClientTarget): string {
 
 function renderMain(): void {
   const target = store.selectedTarget();
+  viewSwitch.hidden = target === null;
   if (!target) {
     targetHeader.replaceChildren();
     hopTable.replaceChildren(empty("no targets"));
@@ -66,7 +143,10 @@ function renderMain(): void {
   const rounds: Round[] = target.rounds;
   renderHeader(target);
   renderTable(hopTable, rounds);
+  hookRowClicks();
+  applyRowHighlight();
   renderHeatmap(heatCanvas, rounds, tooltip);
+  if (view === "map" && mapHandle) mapHandle.setPath(target.id, rounds);
 }
 
 function renderHeader(target: ClientTarget): void {
@@ -100,9 +180,17 @@ function empty(text: string): HTMLElement {
   return p;
 }
 
+for (const button of viewSwitch.querySelectorAll("button")) {
+  button.addEventListener("click", () => {
+    void switchView(button.dataset.view as View);
+  });
+}
+
 store.subscribe(render);
 // Times ("12s ago") go stale between rounds, so refresh the sidebar cheaply.
 window.setInterval(renderSidebar, 1000);
 // The heatmap sizes itself to its container.
-window.addEventListener("resize", renderMain);
+window.addEventListener("resize", () => {
+  if (view === "table") renderMain();
+});
 connect();

@@ -142,6 +142,71 @@ body {
   font-size: 13px;
 }
 
+/* view switcher */
+
+#view-switch {
+  display: inline-flex;
+  gap: 2px;
+  margin: 0 0 14px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+}
+
+#view-switch button {
+  border: 0;
+  border-radius: 6px;
+  padding: 5px 14px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+#view-switch button.selected {
+  background: var(--panel-2);
+  color: var(--text);
+  outline: 1px solid var(--border);
+}
+
+/* map view */
+
+#map-section {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel);
+  overflow: hidden;
+}
+
+#map-section .legend {
+  padding: 8px 12px 10px;
+  margin: 0;
+}
+
+.map-canvas {
+  width: 100%;
+  height: min(62vh, 640px);
+  min-height: 380px;
+}
+
+#map-section .maplibregl-ctrl-attrib {
+  background: #0e0e12cc;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+#map-section .maplibregl-ctrl-attrib a {
+  color: var(--muted);
+}
+
+/* highlighted table row */
+
+tr.highlighted td {
+  background: #7fe0b617;
+}
+
 h2 {
   margin: 22px 0 8px;
   font-size: 12px;

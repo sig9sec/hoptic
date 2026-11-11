@@ -134,7 +134,9 @@ export function renderTable(container: HTMLElement, rounds: Round[]): void {
 
 function renderRow(row: RowStats): HTMLTableRowElement {
   const tr = document.createElement("tr");
+  tr.setAttribute("data-ttl", String(row.ttl));
   if (row.destination) tr.classList.add("destination");
+  tr.title = "click to highlight this hop on the map";
   const addr =
     row.addrs.length === 0
       ? "???"
