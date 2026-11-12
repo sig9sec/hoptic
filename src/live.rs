@@ -145,6 +145,22 @@ pub enum WsOut {
     Round { target_id: String, round: LiveRound },
     /// One analysis event.
     Event { event: EventInfo },
+    /// An ad-hoc probe requested from the UI started.
+    ProbeStarted {
+        probe_id: String,
+        host: String,
+        addr: String,
+        protocol: String,
+        port: u16,
+        rounds: usize,
+    },
+    /// One round of a running ad-hoc probe.
+    ProbeRound { probe_id: String, round: LiveRound },
+    /// An ad-hoc probe finished; `error` is set when it never ran.
+    ProbeDone {
+        probe_id: String,
+        error: Option<String>,
+    },
 }
 
 /// A target plus its rounds, oldest first.

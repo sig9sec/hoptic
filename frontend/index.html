@@ -26,6 +26,14 @@
         </nav>
         <section id="table-section">
           <h2>hops</h2>
+          <div class="replay-bar">
+            <label>
+              <input type="checkbox" id="replay-toggle" />
+              history
+            </label>
+            <input type="range" id="replay-slider" min="0" max="1440" step="5" value="0" />
+            <span id="replay-label">now</span>
+          </div>
           <div id="hop-table" class="table-wrap"></div>
         </section>
         <section id="heatmap-section">
@@ -53,6 +61,20 @@
             </label>
           </div>
           <div id="event-feed" class="feed-wrap"></div>
+        </section>
+        <section id="probe-section" hidden>
+          <div class="probe-form">
+            <input id="probe-host" placeholder="host or ip" autocomplete="off" />
+            <select id="probe-protocol" title="protocol">
+              <option value="icmp">icmp</option>
+              <option value="tcp">tcp</option>
+              <option value="udp">udp</option>
+            </select>
+            <input id="probe-port" placeholder="port" inputmode="numeric" />
+            <button id="probe-run" type="button">trace</button>
+          </div>
+          <p id="probe-status" class="legend"></p>
+          <div id="probe-table" class="table-wrap"></div>
         </section>
       </main>
     </div>

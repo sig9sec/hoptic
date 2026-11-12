@@ -22,11 +22,25 @@ const mapSection = document.getElementById("map-section") as HTMLElement;
 const eventsSection = document.getElementById("events-section") as HTMLElement;
 const eventsFilter = document.getElementById("events-filter") as HTMLInputElement;
 const eventFeed = document.getElementById("event-feed") as HTMLElement;
+const probeSection = document.getElementById("probe-section") as HTMLElement;
+const probeHost = document.getElementById("probe-host") as HTMLInputElement;
+const probeProtocol = document.getElementById("probe-protocol") as HTMLSelectElement;
+const probePort = document.getElementById("probe-port") as HTMLInputElement;
+const probeRun = document.getElementById("probe-run") as HTMLButtonElement;
+const probeStatus = document.getElementById("probe-status") as HTMLElement;
+const probeTable = document.getElementById("probe-table") as HTMLElement;
+const replayToggle = document.getElementById("replay-toggle") as HTMLInputElement;
+const replaySlider = document.getElementById("replay-slider") as HTMLInputElement;
+const replayLabel = document.getElementById("replay-label") as HTMLElement;
 
-type View = "table" | "map" | "events";
+type View = "table" | "map" | "events" | "probe";
 let view: View = "table";
 let mapHandle: MapHandle | null = null;
 let highlightedTtl: number | null = null;
+let activeProbe: string | null = null;
+/** Replay window per target id, fetched from /api/rounds. */
+let replayRounds: Round[] | null = null;
+let replayFetchTimer: number | null = null;
 
 async function ensureMap(): Promise<MapHandle> {
   if (!mapHandle) {
@@ -64,6 +78,7 @@ async function switchView(next: View): Promise<void> {
   heatmapSection.hidden = view !== "table";
   mapSection.hidden = view !== "map";
   eventsSection.hidden = view !== "events";
+  probeSection.hidden = view !== "probe";
   if (view === "map") {
     const map = await ensureMap();
     map.setVisible(true);
@@ -74,6 +89,9 @@ async function switchView(next: View): Promise<void> {
   }
   if (view === "events") {
     renderFeed(eventFeed, eventsFilter.checked);
+  }
+  if (view === "probe") {
+    renderProbe();
   }
 }
 
@@ -118,7 +136,11 @@ function renderSidebar(): void {
     meta.className = "target-meta";
     meta.textContent = sidebarMeta(target);
     button.append(dot, host, meta);
-    button.addEventListener("click", () => store.select(target.id));
+    button.addEventListener("click", () => {
+      store.select(target.id);
+      replayRounds = null;
+      if (replayToggle.checked) scheduleReplayFetch();
+    });
     return button;
   });
   targetList.replaceChildren(...items);
@@ -148,14 +170,102 @@ function renderMain(): void {
     heatCanvas.hidden = true;
     return;
   }
-  const rounds: Round[] = target.rounds;
+  // While replaying, the table and heatmap show the fetched window instead
+  // of the live ring.
+  const rounds: Round[] = replayRounds ?? target.rounds;
   renderHeader(target);
   renderTable(hopTable, rounds);
   hookRowClicks();
   applyRowHighlight();
   renderHeatmap(heatCanvas, rounds, tooltip);
-  if (view === "map" && mapHandle) mapHandle.setPath(target.id, rounds);
+  if (view === "map" && mapHandle) mapHandle.setPath(target.id, target.rounds);
   if (view === "events") renderFeed(eventFeed, eventsFilter.checked);
+  if (view === "probe") renderProbe();
+}
+
+// --- ad-hoc probe ---
+
+async function runProbe(): Promise<void> {
+  const host = probeHost.value.trim();
+  if (!host) {
+    probeStatus.textContent = "enter a host to trace";
+    return;
+  }
+  const body: Record<string, unknown> = { host, protocol: probeProtocol.value };
+  const port = Number(probePort.value);
+  if (port > 0) body.port = port;
+  const response = await fetch("/api/probe", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const text = await response.text();
+  if (!response.ok) {
+    probeStatus.textContent = text;
+    return;
+  }
+  const started = JSON.parse(text) as { probe_id: string };
+  activeProbe = started.probe_id;
+  renderProbe();
+}
+
+function renderProbe(): void {
+  const latest = activeProbe ? store.probes.get(activeProbe) : undefined;
+  if (!latest) {
+    probeStatus.textContent = "run a short live trace to any host; nothing is stored";
+    probeTable.replaceChildren();
+    return;
+  }
+  const mode = latest.protocol === "icmp" ? "icmp" : `${latest.protocol}:${latest.port}`;
+  const base = `${latest.host} (${latest.addr}, ${mode})`;
+  probeStatus.textContent = latest.done
+    ? latest.error
+      ? `${base}: ${latest.error}`
+      : `${base}: ${latest.rounds.length} rounds done`
+    : `${base}: round ${latest.rounds.length}/${latest.expectedRounds}`;
+  renderTable(probeTable, latest.rounds);
+}
+
+// --- history replay ---
+
+function replayUntil(): number {
+  const minutesBack = Number(replaySlider.value);
+  return minutesBack === 0 ? Date.now() : Date.now() - minutesBack * 60_000;
+}
+
+function replayLabel2(): string {
+  const minutes = Number(replaySlider.value);
+  if (minutes === 0) return "now";
+  if (minutes < 60) return `${minutes}m back`;
+  return `${Math.floor(minutes / 60)}h ${minutes % 60}m back`;
+}
+
+function scheduleReplayFetch(): void {
+  if (replayFetchTimer !== null) window.clearTimeout(replayFetchTimer);
+  replayFetchTimer = window.setTimeout(() => {
+    replayFetchTimer = null;
+    void fetchReplay();
+  }, 300);
+}
+
+async function fetchReplay(): Promise<void> {
+  const target = store.selectedTarget();
+  if (!target || !replayToggle.checked) return;
+  replayLabel.textContent = replayLabel2();
+  const query = new URLSearchParams({
+    target: target.id,
+    until: String(replayUntil()),
+    limit: "90",
+  });
+  const response = await fetch(`/api/rounds?${query}`);
+  if (!response.ok) {
+    replayRounds = null;
+    replayLabel.textContent = "history unavailable";
+    return;
+  }
+  const body = (await response.json()) as { rounds: Round[] };
+  replayRounds = body.rounds;
+  renderMain();
 }
 
 function renderHeader(target: ClientTarget): void {
@@ -197,6 +307,26 @@ for (const button of viewSwitch.querySelectorAll("button")) {
 
 eventsFilter.addEventListener("change", () => {
   renderFeed(eventFeed, eventsFilter.checked);
+});
+
+probeRun.addEventListener("click", () => {
+  void runProbe();
+});
+probeHost.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") void runProbe();
+});
+
+replayToggle.addEventListener("change", () => {
+  if (replayToggle.checked) {
+    scheduleReplayFetch();
+  } else {
+    replayRounds = null;
+    replayLabel.textContent = "now";
+    renderMain();
+  }
+});
+replaySlider.addEventListener("input", () => {
+  if (replayToggle.checked) scheduleReplayFetch();
 });
 
 store.subscribe(render);

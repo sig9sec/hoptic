@@ -1,29 +1,39 @@
 //! Web UI: axum on a loopback port, static assets embedded at build time,
 //! and a WebSocket that pushes every stored round.
 
+use std::path::PathBuf;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 
+use axum::Json;
 use axum::Router;
 use axum::body::Body;
+use axum::extract::Query;
 use axum::extract::Request;
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use futures_util::{SinkExt, StreamExt};
 use rust_embed::RustEmbed;
+use serde::Deserialize;
 use tokio::sync::broadcast;
 
 use crate::live::LiveState;
 
-/// Shared web state: the live view plus the bus every round is published to.
-/// The message on the bus is already serialized JSON, so each round is
-/// encoded once no matter how many browsers are attached.
+/// Shared web state: the live view, the bus every round and event is
+/// published to, a read-only database connection for history queries, and
+/// the ad-hoc probe guard. The message on the bus is already serialized
+/// JSON, so each round is encoded once no matter how many browsers are
+/// attached.
 #[derive(Clone)]
 pub struct AppState {
     pub live: Arc<Mutex<LiveState>>,
     pub events: broadcast::Sender<String>,
+    pub read: Arc<Mutex<crate::store::Store>>,
+    pub geo: Arc<(PathBuf, PathBuf)>,
+    pub ad_hoc: Arc<AtomicUsize>,
 }
 
 #[derive(RustEmbed)]
@@ -41,10 +51,70 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/api/targets", get(api_targets))
+        .route("/api/rounds", get(api_rounds))
+        .route("/api/probe", post(api_probe))
         .route("/basemap/world.pmtiles", get(basemap))
         .route("/ws", get(ws_upgrade))
         .fallback(static_file)
         .with_state(state)
+}
+
+#[derive(Debug, Deserialize)]
+struct RoundsQuery {
+    /// Wire identity of the target: `host|protocol|port`.
+    target: String,
+    /// Only rounds completed at or before this unix millisecond.
+    until: Option<i64>,
+    limit: Option<usize>,
+}
+
+/// History for the replay view: the rounds of one target ending at `until`.
+async fn api_rounds(State(state): State<AppState>, Query(query): Query<RoundsQuery>) -> Response {
+    let Some((host, protocol, port)) = split_identity(&query.target) else {
+        return (StatusCode::BAD_REQUEST, "target must be host|protocol|port").into_response();
+    };
+    let limit = query.limit.unwrap_or(crate::live::RING_ROUNDS).min(500);
+    let store = state.read.lock().expect("read store poisoned");
+    match store.rounds_before(&host, &protocol, port, query.until, limit) {
+        Ok(rounds) => (
+            [(header::CONTENT_TYPE, "application/json")],
+            [(header::CACHE_CONTROL, "no-store")],
+            serde_json::json!({ "rounds": rounds }).to_string(),
+        )
+            .into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")).into_response(),
+    }
+}
+
+fn split_identity(target: &str) -> Option<(String, String, u16)> {
+    let mut parts = target.splitn(3, '|');
+    let host = parts.next()?;
+    let protocol = parts.next()?;
+    let port = parts.next()?.parse().ok()?;
+    if host.is_empty() || protocol.is_empty() {
+        return None;
+    }
+    Some((host.to_string(), protocol.to_string(), port))
+}
+
+async fn api_probe(
+    State(state): State<AppState>,
+    Json(request): Json<crate::adhoc::ProbeRequest>,
+) -> Response {
+    match crate::adhoc::spawn(
+        request,
+        Arc::clone(&state.geo),
+        state.events.clone(),
+        Arc::clone(&state.ad_hoc),
+    ) {
+        Ok(probe_id) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            serde_json::json!({ "probe_id": probe_id, "rounds": crate::adhoc::ROUNDS }).to_string(),
+        )
+            .into_response(),
+        Err(err) => (StatusCode::TOO_MANY_REQUESTS, err).into_response(),
+    }
 }
 
 async fn index() -> Response {
@@ -238,6 +308,22 @@ mod tests {
     use axum::http::Request;
     use tower::ServiceExt;
 
+    fn app() -> Router {
+        state().1
+    }
+
+    fn state() -> (AppState, Router) {
+        let state = AppState {
+            live: Arc::new(Mutex::new(LiveState::new())),
+            events: broadcast::channel(8).0,
+            read: Arc::new(Mutex::new(crate::store::Store::open_in_memory().unwrap())),
+            geo: Arc::new((PathBuf::new(), PathBuf::new())),
+            ad_hoc: Arc::new(AtomicUsize::new(0)),
+        };
+        let router = router(state.clone());
+        (state, router)
+    }
+
     fn info(host: &str) -> TargetInfo {
         TargetInfo {
             id: format!("{host}|icmp|0"),
@@ -251,16 +337,13 @@ mod tests {
 
     #[tokio::test]
     async fn api_targets_serves_the_live_snapshot() {
-        let state = AppState {
-            live: Arc::new(Mutex::new(LiveState::new())),
-            events: broadcast::channel(8).0,
-        };
+        let (state, router) = state();
         state
             .live
             .lock()
             .unwrap()
             .set_targets(vec![info("1.1.1.1")]);
-        let response = router(state)
+        let response = router
             .oneshot(
                 Request::builder()
                     .uri("/api/targets")
@@ -290,14 +373,125 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn api_rounds_rejects_a_malformed_identity() {
+        for bad in ["1.1.1.1", "1.1.1.1|icmp", "1.1.1.1|icmp|zero"] {
+            let response = app()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/rounds?target={bad}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn api_rounds_returns_the_stored_window() {
+        use crate::enrich::HopEnrichment;
+        use crate::probe::{HopSample, ProbeProtocol, RoundData, RoundReason};
+        use crate::store::CompletedRound;
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let (state, router) = state();
+        {
+            let mut store = state.read.lock().unwrap();
+            for i in 0..5u64 {
+                store
+                    .insert_round(&CompletedRound {
+                        host: "1.1.1.1".to_string(),
+                        protocol: ProbeProtocol::Icmp,
+                        port: 0,
+                        probed_addr: IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+                        completed_at: UNIX_EPOCH
+                            + Duration::from_millis(1_700_000_000_000 + i * 30_000),
+                        duration: Duration::from_secs(1),
+                        round: RoundData {
+                            target_found: true,
+                            reason: RoundReason::TargetFound,
+                            hops: vec![HopSample {
+                                ttl: 1,
+                                addr: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, i as u8 + 1))),
+                                rtt: Some(Duration::from_millis(5)),
+                                destination: true,
+                                reply: Some(crate::probe::ReplyKind::EchoReply),
+                            }],
+                        },
+                        enrichment: vec![HopEnrichment::default()],
+                    })
+                    .unwrap();
+            }
+        }
+
+        // all rounds, oldest first
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/rounds?target=1.1.1.1|icmp|0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["rounds"].as_array().unwrap().len(), 5);
+
+        // until= plus limit= selects the replay window, oldest first
+        let until: i64 = 1_700_000_000_000 + 3 * 30_000;
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/rounds?target=1.1.1.1|icmp|0&until={until}&limit=2"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let rounds = json["rounds"].as_array().unwrap();
+        assert_eq!(rounds.len(), 2, "limit applies");
+        assert_eq!(rounds[0]["hops"][0]["addr"], "192.0.2.3");
+    }
+
+    #[tokio::test]
+    async fn api_probe_validates_before_spawning() {
+        for body in [
+            serde_json::json!({ "host": "" }),
+            serde_json::json!({ "host": "example.org", "protocol": "sctp" }),
+        ] {
+            let response = app()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/probe")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS, "{body}");
+        }
+    }
+
+    #[tokio::test]
     async fn index_answers_even_without_the_frontend_built() {
-        let response = router(AppState {
-            live: Arc::new(Mutex::new(LiveState::new())),
-            events: broadcast::channel(8).0,
-        })
-        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+        let response = app()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let headers = response.headers().clone();
         assert!(
@@ -313,18 +507,15 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_assets_are_not_found() {
-        let response = router(AppState {
-            live: Arc::new(Mutex::new(LiveState::new())),
-            events: broadcast::channel(8).0,
-        })
-        .oneshot(
-            Request::builder()
-                .uri("/assets/does-not-exist.js")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/does-not-exist.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
@@ -336,12 +527,6 @@ mod tests {
                 builder = builder.header("range", range);
             }
             builder.body(Body::empty()).unwrap()
-        };
-        let app = || {
-            router(AppState {
-                live: Arc::new(Mutex::new(LiveState::new())),
-                events: broadcast::channel(8).0,
-            })
         };
 
         // A full read answers 200 with the total length.

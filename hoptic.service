@@ -1,0 +1,18 @@
+[Unit]
+Description=hoptic network path monitor
+Documentation=https://github.com/mic-/hoptic
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/hoptic serve -c %h/hoptic/config.toml
+Restart=on-failure
+RestartSec=5
+
+# The binary carries CAP_NET_RAW as a file capability (make setcap), so no
+# root is needed here. hoptic writes to $XDG_DATA_HOME (default
+# ~/.local/share/hoptic), which is where the database and GeoLite2 files
+# live.
+
+[Install]
+WantedBy=default.target

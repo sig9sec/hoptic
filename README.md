@@ -1,19 +1,66 @@
 # hoptic
 
-Linux network path monitor and visualizer. hoptic continuously traceroutes a
-set of targets, enriches each hop with reverse DNS, ASN and geolocation data,
-detects route changes and performance anomalies, and serves a real-time web UI:
-a world map with animated route arcs, a live MTR-style hop table, per-hop
-latency timelines, and an event feed.
+A Linux network path monitor: it continuously traceroutes a set of targets,
+enriches every hop (reverse DNS, ASN, geolocation), stores history in
+SQLite, watches for route changes and anomalies, and serves a real-time
+dashboard on localhost - a live hop table, a per-round heatmap, a world map
+of the current path, an event feed, one-shot probes, and history replay.
 
-Single self-contained Rust binary (probing powered by
-[trippy-core](https://crates.io/crates/trippy-core)), no root required at
-runtime (`CAP_NET_RAW` via setcap), history in SQLite, UI on localhost.
+One self-contained binary. The only external data is the MaxMind GeoLite2
+databases (downloaded with your free license key) and the TOML config.
 
-Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE),
-at your option.
+## Quickstart
 
-Status: M1 (engine). `hoptic trace <host>` prints a live table.
-`hoptic serve` probes the targets in `config.toml` and stores each round in
-SQLite. See [PLAN.md](PLAN.md) for the architecture, decisions, roadmap and
-known caveats.
+```sh
+make frontend            # build the web UI into frontend/dist (node 20+)
+make setcap-debug        # cargo build + grant CAP_NET_RAW (asks for sudo)
+cp config.toml.example config.toml   # add your MaxMind account id and key
+./target/debug/hoptic serve          # probes and the UI
+```
+
+Then open <http://127.0.0.1:7700>. The UI binds loopback only and has no
+authentication: it can see your network paths, so keep it that way.
+
+`hoptic trace <host>` prints a live MTR-style table to the terminal without
+touching the database; `hoptic update-geo` refreshes the MaxMind databases.
+
+## How it works
+
+- Every target in `config.toml` gets a probe thread (one traceroute round
+  per interval, 30s by default). Rounds flow through one writer thread into
+  SQLite (WAL) and out to every connected browser over a WebSocket.
+- Hops are enriched once, when stored: reverse DNS via the system resolver,
+  ASN and city-level geolocation from GeoLite2. History keeps the snapshot
+  it was stored with.
+- Analysis (route changes, latency shifts, ICMP rate limiting,
+  unreachability) needs `k` consecutive rounds before it fires an event
+  (`[analyze] rounds`, default 3). One odd round is never an event.
+- Raw rounds are kept for a week (configurable), hourly aggregates forever.
+- `SIGHUP` reloads the target list between rounds; everything else needs a
+  restart.
+
+## Installing as a systemd user service
+
+```sh
+make install             # release build + setcap + ~/.local/bin/hoptic
+mkdir -p ~/.config/systemd/user
+cp hoptic.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now hoptic
+```
+
+The unit assumes the config at `~/hoptic/config.toml`; edit the service file
+if yours lives elsewhere. Logs: `journalctl --user -u hoptic -f`.
+
+## Notes and limits
+
+- A rebuild replaces the binary and drops its file capability; re-run
+  `make setcap` (or `make setcap-debug`).
+- Router geolocation is approximate and sometimes plainly wrong; the map
+  grays out hops whose RTT is below the speed-of-light minimum for the
+  claimed distance, and the ASN view stays primary.
+- One vantage point cannot see the reverse path. Mid-path loss with clean
+  hops below is reported as ICMP rate limiting, not as an outage.
+- The license is MIT OR Apache-2.0. Map data: (c) MapLibre demotiles
+  (BSD-3), Natural Earth (public domain); flags: flag-icons (MIT);
+  databases: MaxMind GeoLite2 (their EULA).

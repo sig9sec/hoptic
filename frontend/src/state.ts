@@ -7,9 +7,21 @@ export type ClientTarget = SnapshotTarget;
 
 export type Connection = "connecting" | "open" | "reconnecting";
 
+export interface RunningProbe {
+  host: string;
+  addr: string;
+  protocol: string;
+  port: number;
+  rounds: Round[];
+  expectedRounds: number;
+  error?: string;
+  done: boolean;
+}
+
 class Store {
   targets: ClientTarget[] = [];
   events: EventInfo[] = [];
+  probes = new Map<string, RunningProbe>();
   selected: string | null = null;
   connection: Connection = "connecting";
   private listeners: Array<() => void> = [];
@@ -40,6 +52,33 @@ class Store {
     this.events.push(event);
     if (this.events.length > 300) {
       this.events.shift();
+    }
+    this.emit();
+  }
+
+  applyProbeStarted(message: Extract<ServerMessage, { type: "probe_started" }>): void {
+    this.probes.set(message.probe_id, {
+      host: message.host,
+      addr: message.addr,
+      protocol: message.protocol,
+      port: message.port,
+      rounds: [],
+      expectedRounds: message.rounds,
+      done: false,
+    });
+    this.emit();
+  }
+
+  applyProbeRound(probeId: string, round: Round): void {
+    this.probes.get(probeId)?.rounds.push(round);
+    this.emit();
+  }
+
+  applyProbeDone(probeId: string, error?: string | null): void {
+    const probe = this.probes.get(probeId);
+    if (probe) {
+      probe.done = true;
+      probe.error = error ?? undefined;
     }
     this.emit();
   }
@@ -99,6 +138,12 @@ export function connect(): void {
       }
     } else if (message.type === "event") {
       store.applyEvent(message.event);
+    } else if (message.type === "probe_started") {
+      store.applyProbeStarted(message);
+    } else if (message.type === "probe_round") {
+      store.applyProbeRound(message.probe_id, message.round);
+    } else if (message.type === "probe_done") {
+      store.applyProbeDone(message.probe_id, message.error);
     }
   };
 }

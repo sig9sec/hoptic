@@ -50,7 +50,18 @@ export interface EventInfo {
 export type ServerMessage =
   | { type: "snapshot"; now_ms: number; targets: SnapshotTarget[]; events: EventInfo[] }
   | { type: "round"; target_id: string; round: Round }
-  | { type: "event"; event: EventInfo };
+  | { type: "event"; event: EventInfo }
+  | {
+      type: "probe_started";
+      probe_id: string;
+      host: string;
+      addr: string;
+      protocol: string;
+      port: number;
+      rounds: number;
+    }
+  | { type: "probe_round"; probe_id: string; round: Round }
+  | { type: "probe_done"; probe_id: string; error?: string | null };
 
 /** How many rounds the server keeps per target (src/live.rs RING_ROUNDS). */
 export const RING_ROUNDS = 90;

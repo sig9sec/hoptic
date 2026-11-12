@@ -201,6 +201,61 @@ body {
   color: var(--muted);
 }
 
+/* replay bar and probe form */
+
+.replay-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 10px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.replay-bar input[type="range"] {
+  flex: 1;
+  accent-color: var(--accent);
+}
+
+.probe-form {
+  display: flex;
+  gap: 8px;
+  margin: 0 0 10px;
+}
+
+.probe-form input,
+.probe-form select {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  padding: 7px 10px;
+}
+
+.probe-form #probe-host {
+  flex: 1;
+}
+
+.probe-form #probe-port {
+  width: 80px;
+}
+
+.probe-form button {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+  padding: 7px 16px;
+}
+
+.probe-form button:hover {
+  border-color: var(--accent);
+}
+
 /* event feed */
 
 .feed-header {

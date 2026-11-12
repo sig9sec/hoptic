@@ -1,15 +1,17 @@
 BIN := target/release/hoptic
 DEBUG_BIN := target/debug/hoptic
 FRONTEND := frontend
+PREFIX := $(HOME)/.local
 
-.PHONY: all build release setcap setcap-debug check test fmt clippy clean frontend frontend-dev frontend-check
+.PHONY: all build release setcap setcap-debug check test fmt clippy clean frontend frontend-dev frontend-check install
 
 all: build
 
 build:
 	cargo build
 
-release:
+# The release build embeds the web UI, so it depends on the frontend build.
+release: frontend
 	cargo build --release
 
 # Build the web UI into frontend/dist, where rust-embed picks it up. In
@@ -35,6 +37,12 @@ setcap: release
 
 setcap-debug: build
 	sudo setcap cap_net_raw+p $(DEBUG_BIN)
+
+# Full install for a systemd user service: release binary with the UI
+# embedded, the capability granted, and the binary linked into ~/.local/bin.
+install: setcap
+	install -D $(BIN) $(PREFIX)/bin/hoptic
+	@echo "installed $(PREFIX)/bin/hoptic - copy hoptic.service into ~/.config/systemd/user and enable it (see README)"
 
 check: fmt clippy test
 

@@ -78,6 +78,22 @@ impl Store {
         Ok(store)
     }
 
+    /// A read-only connection for the web layer. WAL mode allows readers
+    /// alongside the writer thread; queries see committed rounds only.
+    /// Migrations are the writer's job, so this fails on a missing schema.
+    pub fn open_readonly(path: &Path) -> anyhow::Result<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("could not open {} read-only", path.display()))?;
+        let store = Self { conn };
+        store
+            .conn
+            .query_row("SELECT 1 FROM rounds LIMIT 1", [], |_| Ok(()))?;
+        Ok(store)
+    }
+
     #[cfg(test)]
     pub(crate) fn open_in_memory() -> anyhow::Result<Self> {
         let conn = Connection::open_in_memory()?;
@@ -103,6 +119,19 @@ impl Store {
         port: u16,
         limit: usize,
     ) -> anyhow::Result<Vec<crate::live::LiveRound>> {
+        self.rounds_before(host, protocol, port, None, limit)
+    }
+
+    /// Rounds completed at or before `before_ms` (None means now), for the
+    /// replay view.
+    pub fn rounds_before(
+        &self,
+        host: &str,
+        protocol: &str,
+        port: u16,
+        before_ms: Option<i64>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<crate::live::LiveRound>> {
         let target_id: Option<i64> = self
             .conn
             .query_row(
@@ -115,12 +144,18 @@ impl Store {
         let Some(target_id) = target_id else {
             return Ok(Vec::new());
         };
-        let mut ids_stmt = self
-            .conn
-            .prepare("SELECT id FROM rounds WHERE target_id = ?1 ORDER BY id DESC LIMIT ?2")?;
+        let mut ids_stmt = self.conn.prepare(
+            "SELECT id FROM rounds
+             WHERE target_id = ?1 AND completed_at <= COALESCE(?2, 9223372036854775807)
+             ORDER BY id DESC LIMIT ?3",
+        )?;
         let ids: Vec<i64> = ids_stmt
             .query_map(
-                params![target_id, i64::try_from(limit).unwrap_or(i64::MAX)],
+                params![
+                    target_id,
+                    before_ms,
+                    i64::try_from(limit).unwrap_or(i64::MAX)
+                ],
                 |row| row.get(0),
             )?
             .collect::<Result<Vec<_>, _>>()

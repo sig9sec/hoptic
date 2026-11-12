@@ -1,3 +1,4 @@
+mod adhoc;
 mod analyze;
 mod config;
 mod duration;

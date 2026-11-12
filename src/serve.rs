@@ -84,7 +84,15 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
 
     let live = Arc::new(Mutex::new(LiveState::new()));
     let (events, _) = broadcast::channel::<String>(256);
-    let server = spawn_web(&config.web.listen, Arc::clone(&live), events.clone())?;
+    let read_store = Store::open_readonly(&config.db_path())
+        .context("open the database read-only for the web layer")?;
+    let server = spawn_web(
+        &config.web.listen,
+        Arc::clone(&live),
+        events.clone(),
+        Arc::new(Mutex::new(read_store)),
+        Arc::new((config.city_db(), config.asn_db())),
+    )?;
 
     let (tx, rx) = mpsc::sync_channel(64);
     let writer_stop = Arc::clone(&stop);
@@ -150,10 +158,13 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
 
 /// Start the axum server on its own tokio runtime. The probe and writer
 /// threads stay plain OS threads; only the web layer is async.
+#[allow(clippy::too_many_arguments)]
 fn spawn_web(
     listen: &std::net::SocketAddr,
     live: Arc<Mutex<LiveState>>,
     events: broadcast::Sender<String>,
+    read: Arc<Mutex<Store>>,
+    geo: Arc<(std::path::PathBuf, std::path::PathBuf)>,
 ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
@@ -163,7 +174,13 @@ fn spawn_web(
     let listener = runtime
         .block_on(async { tokio::net::TcpListener::bind(listen).await })
         .with_context(|| format!("bind {listen} for the web UI"))?;
-    let app = crate::web::router(crate::web::AppState { live, events });
+    let app = crate::web::router(crate::web::AppState {
+        live,
+        events,
+        read,
+        geo,
+        ad_hoc: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    });
     let server = runtime.spawn(async move {
         if let Err(err) = axum::serve(listener, app).await {
             tracing::error!("web UI stopped: {err}");
