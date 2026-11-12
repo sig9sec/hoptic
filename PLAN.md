@@ -274,8 +274,14 @@ Each milestone ends with something runnable and manually verifiable.
   tracer thread per target (trippy cannot be cancelled mid-round) and a writer
   thread owns SQLite. SIGHUP reloads the target list between rounds. The
   `events` table exists and stays empty until M4. tokio is not a dependency
-  yet; it arrives with axum in M2. Not yet done: the overnight run. A rebuild
-  drops the file capability, so that run needs `make setcap-debug` first.
+  yet; it arrives with axum in M2. A rebuild drops the file capability, so
+  that run needs `make setcap-debug` first.
+- Soak (2026-11-12): an 8-hour continuous run with all five targets stored
+  rounds at exact cadence with no gap longer than one round duration, kept
+  RSS flat at 83MB (mostly the mmapped GeoLite2 reader) with exactly eight
+  threads, rolled every completed hour exactly once, and kept enriching
+  (74% rdns, 64% ASN, 76% geo coverage across 41k hop samples; the rest have
+  no records). No unbounded growth in memory, threads, or database size.
 
 ### M2 - live UI
 - axum server, WebSocket broadcast, Vite/TS scaffold embedded via rust-embed.
