@@ -360,6 +360,19 @@ Each milestone ends with something runnable and manually verifiable.
 - Ad-hoc probes from the UI (POST /api/probe + live view), TCP 443 real-traffic
   mode per target and on demand, historical replay with a time slider,
   systemd user unit, install docs, release build with embedded frontend.
+- Status (2026-11-12): done and verified live. POST /api/probe runs 10
+  one-second rounds with full enrichment (own enricher, nothing stored) and
+  streams them as probe_started/probe_round/probe_done WebSocket messages;
+  at most two run at once. GET /api/rounds serves a stored window through a
+  read-only SQLite connection (readers coexist with the writer in WAL); the
+  table view has a history toggle with a 24h slider, and live updates keep
+  accumulating while a window is displayed. make install produces the
+  release binary with the UI embedded plus the capability, hoptic.service
+  is a systemd user unit, README.md covers quickstart through limits.
+  Verified live: a UI-run trace to 1.1.1.1 completed all rounds in the
+  probe view; the replay slider fetched a 2h-old window; the probe-failure
+  fix produced its warning within three reports for an unresolvable
+  target.
 
 ### Post-1.0 ideas (not committed)
 - Push notifications via a generic webhook/ntfy.
