@@ -156,6 +156,13 @@ recent past.
   classic traceroute false positive.
 - Unreachability: destination stops replying for k rounds while earlier hops
   still respond -> critical event.
+- Probe failures are a signal of their own: a resolve or send error
+  produces no rounds, so a local outage (no route, no DNS) is invisible to
+  every round-based detector. The probe loop reports failures to the
+  analyzer at most once per round duration; k consecutive reports become a
+  `probe_failed` warning, closed by a `probe_recovered` info event on the
+  next stored round. A round that could not start is not "the destination
+  is not answering", and the messages say so.
 - Known hard limits (documented in the UI, not "fixed"): the reverse path is
   invisible, ICMP/TCP probes can be treated differently from real traffic,
   MPLS tunnels hide hops, and per-hop RTT deltas across asymmetric routes are

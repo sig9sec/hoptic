@@ -42,6 +42,16 @@ pub(crate) struct RoundReport {
 enum WriterMsg {
     Round(RoundReport),
     Targets(Vec<TargetInfo>),
+    /// Probing could not run: a resolve or send error, so no round exists.
+    /// Reported at most once per round duration (see `probe_loop`).
+    ProbeFailed(ProbeFailure),
+}
+
+struct ProbeFailure {
+    host: String,
+    protocol: ProbeProtocol,
+    port: u16,
+    reason: String,
 }
 
 struct Running {
@@ -253,6 +263,26 @@ fn apply_writer_msg(
 ) {
     match msg {
         WriterMsg::Round(report) => store_report(store, enricher, analyzer, live, events, report),
+        WriterMsg::ProbeFailed(failure) => {
+            let target_id =
+                crate::live::identity(&failure.host, failure.protocol.as_str(), failure.port);
+            let new_events = analyzer.on_probe_failure(
+                &target_id,
+                &failure.host,
+                &failure.reason,
+                analyzer.consecutive_rounds(),
+            );
+            dispatch_events(
+                store,
+                live,
+                events,
+                &failure.host,
+                failure.protocol.as_str(),
+                failure.port,
+                new_events,
+                now_ms(),
+            );
+        }
         WriterMsg::Targets(infos) => {
             let ids: Vec<String> = infos.iter().map(|info| info.id.clone()).collect();
             let added = lock_live(live).set_targets(infos.clone());
@@ -345,15 +375,34 @@ fn store_report(
         &record.enrichment,
         record.completed_at,
     );
+    dispatch_events(
+        store,
+        live,
+        bus,
+        &record.host,
+        record.protocol.as_str(),
+        record.port,
+        events,
+        at_ms,
+    );
+}
+
+/// Store, publish, and broadcast analysis events for one target.
+#[allow(clippy::too_many_arguments)]
+fn dispatch_events(
+    store: &mut Store,
+    live: &Arc<Mutex<LiveState>>,
+    bus: &broadcast::Sender<String>,
+    host: &str,
+    protocol: &str,
+    port: u16,
+    events: Vec<crate::analyze::NewEvent>,
+    at_ms: i64,
+) {
+    let target_id = crate::live::identity(host, protocol, port);
     for event in events {
         let severity = event.severity.as_str();
-        match store.insert_event(
-            &record.host,
-            record.protocol.as_str(),
-            record.port,
-            &event,
-            at_ms,
-        ) {
+        match store.insert_event(host, protocol, port, &event, at_ms) {
             Ok(id) => {
                 let info = EventInfo {
                     id,
@@ -364,21 +413,13 @@ fn store_report(
                     detail: event.detail.clone(),
                     target_id: Some(target_id.clone()),
                 };
-                tracing::info!(
-                    target = %record.host,
-                    kind = event.kind,
-                    severity,
-                    "event: {}",
-                    event.message
-                );
+                tracing::info!(target = %host, kind = event.kind, severity, "event: {}", event.message);
                 lock_live(live).push_event(info.clone());
                 if let Ok(json) = serde_json::to_string(&WsOut::Event { event: info }) {
                     publish(bus, json);
                 }
             }
-            Err(err) => {
-                tracing::error!(target = %record.host, "event insert failed: {err}")
-            }
+            Err(err) => tracing::error!(target = %host, "event insert failed: {err}"),
         }
     }
 }
@@ -527,11 +568,30 @@ fn probe_loop(
     tx: SyncSender<WriterMsg>,
 ) {
     let mut last_addr = None;
+    // Probe failures are reported to the analyzer at most once per round
+    // duration, so k consecutive reports mean the same wall time as k
+    // consecutive rounds for every round-based detector.
+    let mut last_failure_report = Instant::now() - spec.round_duration;
+    let mut report_failure = |reason: String| {
+        if last_failure_report.elapsed() >= spec.round_duration {
+            last_failure_report = Instant::now();
+            let failure = ProbeFailure {
+                host: spec.host.clone(),
+                protocol: spec.protocol,
+                port: spec.port,
+                reason,
+            };
+            if tx.send(WriterMsg::ProbeFailed(failure)).is_err() {
+                tracing::error!(target = %spec.host, "store closed");
+            }
+        }
+    };
     while !global_stop.load(Ordering::Relaxed) && !local_stop.load(Ordering::Relaxed) {
         let addr = match resolve::resolve(&spec.host, spec.family) {
             Ok(addr) => addr,
             Err(err) => {
                 tracing::warn!(target = %spec.host, "resolve failed: {err}");
+                report_failure(format!("resolve failed: {err}"));
                 if !sleep_interruptible(&global_stop, &local_stop, Duration::from_secs(5)) {
                     break;
                 }
@@ -605,6 +665,7 @@ fn probe_loop(
                 break;
             }
             tracing::warn!(target = %spec.host, "probe failed: {err}");
+            report_failure(err.to_string());
             if !sleep_interruptible(&global_stop, &local_stop, Duration::from_secs(5)) {
                 break;
             }
@@ -888,6 +949,60 @@ mod tests {
                 ],
             },
         }
+    }
+
+    /// Probe failures that produce no rounds still reach the analyzer
+    /// through the writer and become broadcast events.
+    #[test]
+    fn writer_forwards_probe_failures_to_the_analyzer() {
+        let mut store = Store::open_in_memory().unwrap();
+        let mut enricher = Enricher::empty();
+        let mut analyzer = Analyzer::new(3);
+        let live = Arc::new(Mutex::new(LiveState::new()));
+        let (events, mut rx) = broadcast::channel::<String>(16);
+
+        let infos = vec![TargetInfo::from_config(&target("1.1.1.1"))];
+        apply_writer_msg(
+            &mut store,
+            &mut enricher,
+            &mut analyzer,
+            &live,
+            &events,
+            WriterMsg::Targets(infos),
+        );
+        rx.try_recv().expect("snapshot");
+
+        for _ in 0..3 {
+            apply_writer_msg(
+                &mut store,
+                &mut enricher,
+                &mut analyzer,
+                &live,
+                &events,
+                WriterMsg::ProbeFailed(ProbeFailure {
+                    host: "1.1.1.1".to_string(),
+                    protocol: ProbeProtocol::Icmp,
+                    port: 0,
+                    reason: "Network is unreachable".to_string(),
+                }),
+            );
+        }
+        let event = rx.try_recv().expect("probe failure event is broadcast");
+        assert!(event.contains("\"kind\":\"probe_failed\""), "{event}");
+        assert!(event.contains("Network is unreachable"), "{event}");
+
+        // a round closes the episode
+        apply_writer_msg(
+            &mut store,
+            &mut enricher,
+            &mut analyzer,
+            &live,
+            &events,
+            WriterMsg::Round(report("1.1.1.1", [1, 1, 1, 1], 12)),
+        );
+        let _round = rx.try_recv().expect("round is broadcast");
+        let event = rx.try_recv().expect("recovery event is broadcast");
+        assert!(event.contains("\"kind\":\"probe_recovered\""), "{event}");
     }
 
     #[test]

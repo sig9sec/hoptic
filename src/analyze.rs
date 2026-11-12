@@ -88,6 +88,12 @@ impl Analyzer {
         self.targets.retain(|id, _| live.contains(id));
     }
 
+    /// The configured k: rounds (or throttled failure reports) a pattern
+    /// must hold before it becomes an event.
+    pub fn consecutive_rounds(&self) -> usize {
+        self.consecutive
+    }
+
     /// Feed one stored round. Returns the events it produced.
     pub fn on_round(
         &mut self,
@@ -101,12 +107,65 @@ impl Analyzer {
         let state = self.targets.entry(target_id.to_string()).or_default();
         state.round_index += 1;
         let mut events = Vec::new();
+        // A stored round means probing works again.
+        if state.probe_failures > 0 {
+            let recovered = probe_recovery_event(state, host);
+            state.probe_failures = 0;
+            state.probe_failed_open = false;
+            if let Some(event) = recovered {
+                events.push(event);
+            }
+        }
         events.extend(route_events(state, host, round, enrichment, consecutive));
         events.extend(latency_events(state, host, round, consecutive));
         events.extend(rate_limit_events(state, host, round, consecutive));
         events.extend(reachability_events(state, host, round, consecutive));
         events
     }
+
+    /// Feed one probe failure (a resolve or send error: no round was
+    /// produced). The probe loop reports failures at most once per round
+    /// duration, so `k` consecutive reports means the same wall time as
+    /// `k` consecutive rounds.
+    pub fn on_probe_failure(
+        &mut self,
+        target_id: &str,
+        host: &str,
+        reason: &str,
+        consecutive: usize,
+    ) -> Vec<NewEvent> {
+        let state = self.targets.entry(target_id.to_string()).or_default();
+        state.probe_failures += 1;
+        state.probe_last_reason = reason.to_string();
+        if state.probe_failures >= consecutive as u32 && !state.probe_failed_open {
+            state.probe_failed_open = true;
+            return vec![NewEvent {
+                severity: Severity::Warning,
+                kind: "probe_failed",
+                message: format!(
+                    "{host}: probing has failed for {} attempts ({reason})",
+                    state.probe_failures
+                ),
+                detail: None,
+            }];
+        }
+        Vec::new()
+    }
+}
+
+fn probe_recovery_event(state: &TargetState, host: &str) -> Option<NewEvent> {
+    if !state.probe_failed_open {
+        return None;
+    }
+    Some(NewEvent {
+        severity: Severity::Info,
+        kind: "probe_recovered",
+        message: format!(
+            "{host}: probing recovered after failing for {} attempts ({})",
+            state.probe_failures, state.probe_last_reason
+        ),
+        detail: None,
+    })
 }
 
 #[derive(Debug, Default)]
@@ -128,6 +187,12 @@ struct TargetState {
     dest_missing: u32,
     unreachable_open: bool,
     unreachable_any_hop_replied: bool,
+    /// Consecutive probe-failure reports (resolve or send errors, which
+    /// produce no rounds at all). Without this, a local outage - no route,
+    /// no DNS - is invisible to every round-based detector.
+    probe_failures: u32,
+    probe_failed_open: bool,
+    probe_last_reason: String,
 }
 
 #[derive(Debug, Clone)]
@@ -776,6 +841,61 @@ mod tests {
             assert!(feed(&mut an, &silent, &asns, true).is_empty());
         }
         assert_eq!(feed(&mut an, &silent, &asns, true).len(), 1);
+    }
+
+    #[test]
+    fn probe_failures_fire_once_and_recover_on_the_next_round() {
+        let mut an = analyzer();
+        // fewer than k throttled reports stay quiet
+        for _ in 0..(K - 1) {
+            assert!(
+                an.on_probe_failure("t|icmp|0", "t", "Network is unreachable", K)
+                    .is_empty()
+            );
+        }
+        let events = an.on_probe_failure("t|icmp|0", "t", "Network is unreachable", K);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].kind, "probe_failed");
+        assert_eq!(events[0].severity, Severity::Warning);
+        assert!(events[0].message.contains("Network is unreachable"));
+        // still failing: one event per episode
+        assert!(
+            an.on_probe_failure("t|icmp|0", "t", "Network is unreachable", K)
+                .is_empty()
+        );
+        // the next stored round closes the episode
+        let events = feed(&mut an, &path(&[A]), &[None], true);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].kind, "probe_recovered");
+        assert_eq!(events[0].severity, Severity::Info);
+        // and a later failure episode can alert again
+        for _ in 0..(K - 1) {
+            assert!(
+                an.on_probe_failure("t|icmp|0", "t", "resolve failed", K)
+                    .is_empty()
+            );
+        }
+        let events = an.on_probe_failure("t|icmp|0", "t", "resolve failed", K);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].kind, "probe_failed");
+    }
+
+    #[test]
+    fn a_short_probe_failure_burst_never_alerts() {
+        let mut an = analyzer();
+        for _ in 0..(K - 1) {
+            assert!(
+                an.on_probe_failure("t|icmp|0", "t", "no route", K)
+                    .is_empty()
+            );
+        }
+        // a round arrives: the counter resets without a recovery event
+        let events = feed(&mut an, &path(&[A]), &[None], true);
+        assert!(events.is_empty(), "{events:?}");
+        assert!(
+            an.on_probe_failure("t|icmp|0", "t", "no route", K)
+                .is_empty()
+        );
     }
 
     #[test]
