@@ -75,11 +75,23 @@ class Store {
   }
 
   applyProbeDone(probeId: string, error?: string | null): void {
-    const probe = this.probes.get(probeId);
-    if (probe) {
-      probe.done = true;
-      probe.error = error ?? undefined;
+    // A probe that fails before starting (bad host, no route) never sends
+    // probe_started; still show its error instead of ignoring it.
+    let probe = this.probes.get(probeId);
+    if (!probe) {
+      probe = {
+        host: "unknown host",
+        addr: "",
+        protocol: "",
+        port: 0,
+        rounds: [],
+        expectedRounds: 0,
+        done: false,
+      };
+      this.probes.set(probeId, probe);
     }
+    probe.done = true;
+    probe.error = error ?? undefined;
     this.emit();
   }
 
