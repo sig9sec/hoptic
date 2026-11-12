@@ -18,9 +18,10 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::Context;
 use tokio::sync::broadcast;
 
+use crate::analyze::Analyzer;
 use crate::config::{Config, TargetConfig, TargetKey};
 use crate::enrich::{Enricher, HopEnrichment};
-use crate::live::{LiveRound, LiveState, RING_ROUNDS, TargetInfo, WsOut};
+use crate::live::{EventInfo, LiveRound, LiveState, RING_ROUNDS, TargetInfo, WsOut};
 use crate::probe::{self, ProbeConfig, ProbeProtocol};
 use crate::resolve;
 use crate::store::{CompletedRound, Store};
@@ -81,6 +82,7 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
     let asn_path = config.asn_db();
     let retention = config.retention;
     let writer_live = Arc::clone(&live);
+    let analyze_rounds = config.analyze.consecutive_rounds;
     let writer = thread::Builder::new()
         .name("hoptic-store".to_string())
         .spawn(move || {
@@ -93,6 +95,7 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
                 writer_stop,
                 writer_live,
                 events,
+                analyze_rounds,
             )
         })
         .context("spawn store thread")?;
@@ -193,8 +196,10 @@ fn writer_loop(
     stop: Arc<AtomicBool>,
     live: Arc<Mutex<LiveState>>,
     events: broadcast::Sender<String>,
+    analyze_rounds: usize,
 ) -> anyhow::Result<()> {
     let mut enricher = Enricher::open(&city_path, &asn_path);
+    let mut analyzer = Analyzer::new(analyze_rounds);
     let mut last_maintain = Instant::now();
     if let Err(err) = store.maintain(now_ms(), retention) {
         tracing::error!("retention failed: {err}");
@@ -202,12 +207,26 @@ fn writer_loop(
     loop {
         if stop.load(Ordering::Relaxed) {
             while let Ok(msg) = rx.try_recv() {
-                apply_writer_msg(&mut store, &mut enricher, &live, &events, msg);
+                apply_writer_msg(
+                    &mut store,
+                    &mut enricher,
+                    &mut analyzer,
+                    &live,
+                    &events,
+                    msg,
+                );
             }
             break;
         }
         match rx.recv_timeout(Duration::from_secs(1)) {
-            Ok(msg) => apply_writer_msg(&mut store, &mut enricher, &live, &events, msg),
+            Ok(msg) => apply_writer_msg(
+                &mut store,
+                &mut enricher,
+                &mut analyzer,
+                &live,
+                &events,
+                msg,
+            ),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
@@ -227,13 +246,15 @@ fn writer_loop(
 fn apply_writer_msg(
     store: &mut Store,
     enricher: &mut Enricher,
+    analyzer: &mut Analyzer,
     live: &Arc<Mutex<LiveState>>,
     events: &broadcast::Sender<String>,
     msg: WriterMsg,
 ) {
     match msg {
-        WriterMsg::Round(report) => store_report(store, enricher, live, events, report),
+        WriterMsg::Round(report) => store_report(store, enricher, analyzer, live, events, report),
         WriterMsg::Targets(infos) => {
+            let ids: Vec<String> = infos.iter().map(|info| info.id.clone()).collect();
             let added = lock_live(live).set_targets(infos.clone());
             for id in &added {
                 let Some(info) = infos.iter().find(|info| &info.id == id) else {
@@ -246,6 +267,13 @@ fn apply_writer_msg(
                     }
                 }
             }
+            // A restarted hoptic shows the recent event feed again.
+            match store.recent_events(crate::analyze::EVENT_RING) {
+                Ok(history) => lock_live(live).attach_events(history),
+                Err(err) => tracing::warn!("could not load event history: {err}"),
+            }
+            // Targets gone from the config leave the analyzer too.
+            analyzer.retain(&ids);
             publish(events, lock_live(live).snapshot_json());
             tracing::info!(targets = infos.len(), "target list updated");
         }
@@ -265,8 +293,9 @@ fn publish(events: &broadcast::Sender<String>, json: String) {
 fn store_report(
     store: &mut Store,
     enricher: &mut Enricher,
+    analyzer: &mut Analyzer,
     live: &Arc<Mutex<LiveState>>,
-    events: &broadcast::Sender<String>,
+    bus: &broadcast::Sender<String>,
     report: RoundReport,
 ) {
     let enrichment: Vec<HopEnrichment> = report
@@ -300,10 +329,67 @@ fn store_report(
         Err(err) => tracing::error!(target = %record.host, "insert failed: {err}"),
     }
     lock_live(live).push_round(&target_id, round.clone());
-    let message = WsOut::Round { target_id, round };
+    let message = WsOut::Round {
+        target_id: target_id.clone(),
+        round,
+    };
     if let Ok(json) = serde_json::to_string(&message) {
-        publish(events, json);
+        publish(bus, json);
     }
+
+    let at_ms = unix_ms(record.completed_at);
+    let events = analyzer.on_round(
+        &target_id,
+        &record.host,
+        &record.round,
+        &record.enrichment,
+        record.completed_at,
+    );
+    for event in events {
+        let severity = event.severity.as_str();
+        match store.insert_event(
+            &record.host,
+            record.protocol.as_str(),
+            record.port,
+            &event,
+            at_ms,
+        ) {
+            Ok(id) => {
+                let info = EventInfo {
+                    id,
+                    at_ms,
+                    severity: severity.to_string(),
+                    kind: event.kind.to_string(),
+                    message: event.message.clone(),
+                    detail: event.detail.clone(),
+                    target_id: Some(target_id.clone()),
+                };
+                tracing::info!(
+                    target = %record.host,
+                    kind = event.kind,
+                    severity,
+                    "event: {}",
+                    event.message
+                );
+                lock_live(live).push_event(info.clone());
+                if let Ok(json) = serde_json::to_string(&WsOut::Event { event: info }) {
+                    publish(bus, json);
+                }
+            }
+            Err(err) => {
+                tracing::error!(target = %record.host, "event insert failed: {err}")
+            }
+        }
+    }
+}
+
+fn unix_ms(time: SystemTime) -> i64 {
+    i64::try_from(
+        time.duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(i64::MAX)
 }
 
 fn now_ms() -> i64 {
@@ -352,9 +438,10 @@ impl Supervisor {
         if config.data_dir != self.config.data_dir
             || config.retention != self.config.retention
             || config.web != self.config.web
+            || config.analyze != self.config.analyze
         {
             tracing::warn!(
-                "data_dir, retention, or web change needs a restart; reloading targets only"
+                "data_dir, retention, web, or analyze change needs a restart; reloading targets only"
             );
         }
         self.config.targets = config.targets;
@@ -650,6 +737,7 @@ mod tests {
     fn writer_stores_rounds_feeds_the_live_view_and_hydrates() {
         let mut store = Store::open_in_memory().unwrap();
         let mut enricher = Enricher::empty();
+        let mut analyzer = Analyzer::new(3);
         let live = Arc::new(Mutex::new(LiveState::new()));
         let (events, mut rx) = broadcast::channel::<String>(16);
 
@@ -657,6 +745,7 @@ mod tests {
         apply_writer_msg(
             &mut store,
             &mut enricher,
+            &mut analyzer,
             &live,
             &events,
             WriterMsg::Targets(infos.clone()),
@@ -667,6 +756,7 @@ mod tests {
         apply_writer_msg(
             &mut store,
             &mut enricher,
+            &mut analyzer,
             &live,
             &events,
             WriterMsg::Round(report("1.1.1.1", [1, 1, 1, 1], 12)),
@@ -687,9 +777,11 @@ mod tests {
         // A restarted hoptic hydrates its live ring from the store through
         // the same target list message.
         let restarted = Arc::new(Mutex::new(LiveState::new()));
+        let mut fresh_analyzer = Analyzer::new(3);
         apply_writer_msg(
             &mut store,
             &mut enricher,
+            &mut fresh_analyzer,
             &restarted,
             &events,
             WriterMsg::Targets(infos),
@@ -699,6 +791,103 @@ mod tests {
         };
         assert_eq!(targets[0].rounds.len(), 1, "history is hydrated");
         assert_eq!(targets[0].rounds[0].hops[1].addr, None);
+    }
+
+    /// The analyzer runs inside the writer: k unreachable rounds become a
+    /// stored event, a live-feed entry, a broadcast message, and hydrate
+    /// back after a restart.
+    #[test]
+    fn writer_runs_the_analyzer_and_broadcasts_events() {
+        let mut store = Store::open_in_memory().unwrap();
+        let mut enricher = Enricher::empty();
+        let mut analyzer = Analyzer::new(3);
+        let live = Arc::new(Mutex::new(LiveState::new()));
+        let (events, mut rx) = broadcast::channel::<String>(16);
+
+        let infos = vec![TargetInfo::from_config(&target("1.1.1.1"))];
+        apply_writer_msg(
+            &mut store,
+            &mut enricher,
+            &mut analyzer,
+            &live,
+            &events,
+            WriterMsg::Targets(infos),
+        );
+        rx.try_recv().expect("snapshot");
+
+        for i in 0..3 {
+            apply_writer_msg(
+                &mut store,
+                &mut enricher,
+                &mut analyzer,
+                &live,
+                &events,
+                WriterMsg::Round(blackout("1.1.1.1", [1, 1, 1, 1], i)),
+            );
+            let round = rx.try_recv().expect("round is broadcast");
+            assert!(round.contains("\"type\":\"round\""), "{round}");
+        }
+        let event = rx
+            .try_recv()
+            .expect("event is broadcast after the k-th round");
+        assert!(event.contains("\"type\":\"event\""), "{event}");
+        assert!(event.contains("\"kind\":\"unreachable\""), "{event}");
+        assert!(event.contains("\"severity\":\"critical\""), "{event}");
+
+        let stored = store.recent_events(10).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].kind, "unreachable");
+        assert_eq!(
+            stored[0].target_id.as_deref(),
+            Some(crate::live::identity("1.1.1.1", "icmp", 0).as_str())
+        );
+
+        // restart: the feed rehydrates from the events table
+        let restarted = Arc::new(Mutex::new(LiveState::new()));
+        let mut fresh_analyzer = Analyzer::new(3);
+        apply_writer_msg(
+            &mut store,
+            &mut enricher,
+            &mut fresh_analyzer,
+            &restarted,
+            &events,
+            WriterMsg::Targets(vec![TargetInfo::from_config(&target("1.1.1.1"))]),
+        );
+        let snapshot = restarted.lock().unwrap().snapshot_json();
+        assert!(snapshot.contains("unreachable"), "{snapshot}");
+    }
+
+    /// A round where the destination no longer answers but the first hop
+    /// does: the unreachability precondition.
+    fn blackout(host: &str, addr: [u8; 4], seq: i64) -> RoundReport {
+        RoundReport {
+            host: host.to_string(),
+            protocol: ProbeProtocol::Icmp,
+            port: 0,
+            probed_addr: IpAddr::V4(Ipv4Addr::from(addr)),
+            completed_at: SystemTime::UNIX_EPOCH + Duration::from_millis((1000 + seq) as u64),
+            duration: Duration::from_secs(30),
+            round: RoundData {
+                target_found: false,
+                reason: RoundReason::TimeLimitExceeded,
+                hops: vec![
+                    HopSample {
+                        ttl: 1,
+                        addr: Some(IpAddr::V4(Ipv4Addr::from(addr))),
+                        rtt: Some(Duration::from_millis(5)),
+                        destination: false,
+                        reply: Some(crate::probe::ReplyKind::TimeExceeded),
+                    },
+                    HopSample {
+                        ttl: 2,
+                        addr: None,
+                        rtt: None,
+                        destination: false,
+                        reply: None,
+                    },
+                ],
+            },
+        }
     }
 
     #[test]

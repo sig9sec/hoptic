@@ -1,7 +1,7 @@
 // Client state: the rounds received from the server, plus one WebSocket
 // connection that keeps them current.
 
-import { RING_ROUNDS, Round, ServerMessage, SnapshotTarget } from "./types";
+import { RING_ROUNDS, EventInfo, Round, ServerMessage, SnapshotTarget } from "./types";
 
 export type ClientTarget = SnapshotTarget;
 
@@ -9,6 +9,7 @@ export type Connection = "connecting" | "open" | "reconnecting";
 
 class Store {
   targets: ClientTarget[] = [];
+  events: EventInfo[] = [];
   selected: string | null = null;
   connection: Connection = "connecting";
   private listeners: Array<() => void> = [];
@@ -25,11 +26,20 @@ class Store {
     return this.targets.find((target) => target.id === this.selected) ?? null;
   }
 
-  applySnapshot(targets: SnapshotTarget[]): void {
+  applySnapshot(targets: SnapshotTarget[], events: EventInfo[]): void {
     const stillThere = targets.some((target) => target.id === this.selected);
     this.targets = targets;
+    this.events = events;
     if (!stillThere) {
       this.selected = targets[0]?.id ?? null;
+    }
+    this.emit();
+  }
+
+  applyEvent(event: EventInfo): void {
+    this.events.push(event);
+    if (this.events.length > 300) {
+      this.events.shift();
     }
     this.emit();
   }
@@ -82,11 +92,13 @@ export function connect(): void {
       return;
     }
     if (message.type === "snapshot") {
-      store.applySnapshot(message.targets);
+      store.applySnapshot(message.targets, message.events);
     } else if (message.type === "round") {
       if (!store.applyRound(message.target_id, message.round)) {
         socket.close();
       }
+    } else if (message.type === "event") {
+      store.applyEvent(message.event);
     }
   };
 }

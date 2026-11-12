@@ -1,3 +1,4 @@
+mod analyze;
 mod config;
 mod duration;
 mod enrich;

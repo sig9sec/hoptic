@@ -27,6 +27,7 @@ pub struct Config {
     pub data_dir: PathBuf,
     pub retention: Duration,
     pub web: WebConfig,
+    pub analyze: AnalyzeConfig,
     pub geo: Option<GeoCredentials>,
     pub targets: Vec<TargetConfig>,
 }
@@ -34,6 +35,13 @@ pub struct Config {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebConfig {
     pub listen: SocketAddr,
+}
+
+/// Analysis tuning. `consecutive_rounds` is the k in "alert after k
+/// consecutive rounds"; 3 means one odd round is never an event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnalyzeConfig {
+    pub consecutive_rounds: usize,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -57,6 +65,7 @@ impl std::fmt::Debug for Config {
             .field("data_dir", &self.data_dir)
             .field("retention", &self.retention)
             .field("web", &self.web)
+            .field("analyze", &self.analyze)
             .field("geo", &self.geo)
             .field("targets", &self.targets)
             .finish()
@@ -177,6 +186,17 @@ pub fn parse(text: &str) -> anyhow::Result<Config> {
             listen: match file.web.as_ref().and_then(|web| web.listen.as_deref()) {
                 Some(raw) => parse_listen(raw)?,
                 None => parse_listen(DEFAULT_WEB_LISTEN)?,
+            },
+        },
+        analyze: AnalyzeConfig {
+            consecutive_rounds: match file.analyze.as_ref().and_then(|a| a.rounds) {
+                Some(rounds) => {
+                    if rounds == 0 || rounds > 100 {
+                        anyhow::bail!("analyze.rounds must be between 1 and 100, got {rounds}");
+                    }
+                    rounds
+                }
+                None => 3,
             },
         },
         geo: match file.geo {
@@ -356,6 +376,7 @@ struct FileConfig {
     geo: Option<FileGeo>,
     probe: Option<FileProbe>,
     web: Option<FileWeb>,
+    analyze: Option<FileAnalyze>,
     #[serde(default)]
     targets: Vec<FileTarget>,
 }
@@ -382,6 +403,12 @@ struct FileProbe {
 #[serde(deny_unknown_fields)]
 struct FileWeb {
     listen: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileAnalyze {
+    rounds: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -473,6 +500,44 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.targets[0].host, "eva.fhack.me");
+    }
+
+    #[test]
+    fn analyze_rounds_default_to_three_and_stay_bounded() {
+        let config = parse(
+            r#"
+            [[targets]]
+            host = "1.1.1.1"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.analyze.consecutive_rounds, 3);
+
+        let config = parse(
+            r#"
+            [analyze]
+            rounds = 5
+            [[targets]]
+            host = "1.1.1.1"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.analyze.consecutive_rounds, 5);
+
+        for bad in ["0", "101"] {
+            assert!(
+                parse(&format!(
+                    r#"
+                    [analyze]
+                    rounds = {bad}
+                    [[targets]]
+                    host = "1.1.1.1"
+                    "#
+                ))
+                .is_err(),
+                "rounds = {bad} must be rejected"
+            );
+        }
     }
 
     #[test]

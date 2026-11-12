@@ -37,9 +37,20 @@ export interface SnapshotTarget extends TargetInfo {
   rounds: Round[];
 }
 
+export interface EventInfo {
+  id: number;
+  at_ms: number;
+  severity: "info" | "warning" | "critical" | string;
+  kind: string;
+  message: string;
+  detail?: string;
+  target_id?: string;
+}
+
 export type ServerMessage =
-  | { type: "snapshot"; now_ms: number; targets: SnapshotTarget[] }
-  | { type: "round"; target_id: string; round: Round };
+  | { type: "snapshot"; now_ms: number; targets: SnapshotTarget[]; events: EventInfo[] }
+  | { type: "round"; target_id: string; round: Round }
+  | { type: "event"; event: EventInfo };
 
 /** How many rounds the server keeps per target (src/live.rs RING_ROUNDS). */
 export const RING_ROUNDS = 90;

@@ -184,6 +184,75 @@ impl Store {
             .context("count hops")
     }
 
+    /// Store an analysis event. The target identity is resolved to its
+    /// database row, like rounds are.
+    pub fn insert_event(
+        &mut self,
+        host: &str,
+        protocol: &str,
+        port: u16,
+        event: &crate::analyze::NewEvent,
+        at_ms: i64,
+    ) -> anyhow::Result<i64> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO targets (host, protocol, port) VALUES (?1, ?2, ?3)
+             ON CONFLICT (host, protocol, port) DO NOTHING",
+            params![host, protocol, port],
+        )?;
+        let target_id: i64 = tx.query_row(
+            "SELECT id FROM targets WHERE host = ?1 AND protocol = ?2 AND port = ?3",
+            params![host, protocol, port],
+            |row| row.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO events (target_id, at, severity, kind, message, detail)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                target_id,
+                at_ms,
+                event.severity.as_str(),
+                event.kind,
+                event.message,
+                event.detail,
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Recent events, newest first, with the target identity attached so
+    /// the feed can label rows after a restart.
+    pub fn recent_events(&self, limit: usize) -> anyhow::Result<Vec<crate::live::EventInfo>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT e.id, e.at, e.severity, e.kind, e.message, e.detail,
+                    t.host, t.protocol, t.port
+             FROM events e LEFT JOIN targets t ON t.id = e.target_id
+             ORDER BY e.id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
+            let host: Option<String> = row.get(6)?;
+            let protocol: Option<String> = row.get(7)?;
+            let port: Option<u16> = row.get(8)?;
+            Ok(crate::live::EventInfo {
+                id: row.get(0)?,
+                at_ms: row.get(1)?,
+                severity: row.get(2)?,
+                kind: row.get(3)?,
+                message: row.get(4)?,
+                detail: row.get(5)?,
+                target_id: match (host, protocol, port) {
+                    (Some(host), Some(protocol), Some(port)) => {
+                        Some(crate::live::identity(&host, &protocol, port))
+                    }
+                    _ => None,
+                },
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().context("load events")
+    }
+
     pub fn insert_round(&mut self, round: &CompletedRound) -> anyhow::Result<i64> {
         let tx = self.conn.transaction()?;
         let id = insert_round(&tx, round)?;

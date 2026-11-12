@@ -3,6 +3,7 @@
 // changes it.
 
 import { renderHeatmap } from "./heatmap";
+import { renderFeed } from "./events";
 import type { MapHandle } from "./map";
 import { ClientTarget, connect, store } from "./state";
 import { renderTable } from "./table";
@@ -18,8 +19,11 @@ const viewSwitch = document.getElementById("view-switch") as HTMLElement;
 const tableSection = document.getElementById("table-section") as HTMLElement;
 const heatmapSection = document.getElementById("heatmap-section") as HTMLElement;
 const mapSection = document.getElementById("map-section") as HTMLElement;
+const eventsSection = document.getElementById("events-section") as HTMLElement;
+const eventsFilter = document.getElementById("events-filter") as HTMLInputElement;
+const eventFeed = document.getElementById("event-feed") as HTMLElement;
 
-type View = "table" | "map";
+type View = "table" | "map" | "events";
 let view: View = "table";
 let mapHandle: MapHandle | null = null;
 let highlightedTtl: number | null = null;
@@ -59,6 +63,7 @@ async function switchView(next: View): Promise<void> {
   tableSection.hidden = view !== "table";
   heatmapSection.hidden = view !== "table";
   mapSection.hidden = view !== "map";
+  eventsSection.hidden = view !== "events";
   if (view === "map") {
     const map = await ensureMap();
     map.setVisible(true);
@@ -66,6 +71,9 @@ async function switchView(next: View): Promise<void> {
     if (target) map.setPath(target.id, target.rounds);
   } else {
     mapHandle?.setVisible(false);
+  }
+  if (view === "events") {
+    renderFeed(eventFeed, eventsFilter.checked);
   }
 }
 
@@ -147,6 +155,7 @@ function renderMain(): void {
   applyRowHighlight();
   renderHeatmap(heatCanvas, rounds, tooltip);
   if (view === "map" && mapHandle) mapHandle.setPath(target.id, rounds);
+  if (view === "events") renderFeed(eventFeed, eventsFilter.checked);
 }
 
 function renderHeader(target: ClientTarget): void {
@@ -185,6 +194,10 @@ for (const button of viewSwitch.querySelectorAll("button")) {
     void switchView(button.dataset.view as View);
   });
 }
+
+eventsFilter.addEventListener("change", () => {
+  renderFeed(eventFeed, eventsFilter.checked);
+});
 
 store.subscribe(render);
 // Times ("12s ago") go stale between rounds, so refresh the sidebar cheaply.

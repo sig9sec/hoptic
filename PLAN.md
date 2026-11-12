@@ -173,11 +173,14 @@ loopback because the UI has no authentication).
   iteration does not rebuild hoptic.
 - `GET /api/targets` - the full live snapshot as JSON (same payload the
   WebSocket sends on connect).
+- `GET /basemap/world.pmtiles` - the embedded basemap, with 206 range
+  replies.
 - `GET /ws` - WebSocket. Messages are JSON, tagged with `type`:
-  - `snapshot` - every target with its ring of recent rounds. Sent on
-    connect, when a client falls behind (broadcast lag), and whenever the
-    target list changes (SIGHUP).
+  - `snapshot` - every target with its ring of recent rounds plus the
+    recent events. Sent on connect, when a client falls behind (broadcast
+    lag), and whenever the target list changes (SIGHUP).
   - `round` - one stored round for a known target, enrichment included.
+  - `event` - one analysis event.
 
 Later milestones add REST history endpoints (`rounds?since=`,
 `hopseries?addr=`, `events`) for replay and analysis views, and `POST
@@ -213,8 +216,10 @@ edit TOML, then SIGHUP to reload.
   segments gray, rather than drawing absurd geometry. Known limits
   documented in the view: the reverse path is invisible, and per-hop RTT
   deltas across asymmetric routes are not link latencies.
-- Event feed (M4): chronological anomalies with severity, plus a
-  route-change history strip (timeline of distinct paths).
+- Event feed (M4): chronological anomalies with severity (info / warning /
+  critical), newest first, with a filter that follows the selected target.
+  Events persist in the `events` table and rehydrate into the feed after a
+  restart.
 
 ## Repository layout
 
@@ -327,6 +332,22 @@ Each milestone ends with something runnable and manually verifiable.
 - Done when: toggling VPN or restarting the router produces a route-change
   event; an induced outage produces the right classification; known
   rate-limited routers (tested on a real path) do not produce false alarms.
+- Status (2026-11-12): code complete and verified live on real paths.
+  `src/analyze.rs` runs inside the writer thread (rounds arrive in order,
+  no locking): route changes use k-consecutive hysteresis with the
+  learned/missed rules from the plan and the two-tier ASN/IP split;
+  latency baselines are per-hop-address EWMA + MAD, frozen for the duration
+  of an episode so a sustained shift cannot mask its own recovery, pruned
+  when an address leaves the path; mid-path silence with clean downstream
+  is informational rate limiting keyed by segment; k rounds without a
+  destination reply is a critical unreachability event with an info
+  recovery event. Events land in the `events` table, the live feed ring
+  (100), and a `event` WebSocket message; a restart rehydrates the feed.
+  k is `[analyze] rounds` (default 3). Verified live: the known silent
+  Fastweb and Hetzner hops produced rate-limit notices within three rounds
+  and the feed pushed them to the browser in real time. The physical
+  acceptance checks (VPN toggle, router restart, induced outage) need the
+  author's hands; the classifier paths are unit-covered.
 
 ### M5 - polish and packaging
 - Ad-hoc probes from the UI (POST /api/probe + live view), TCP 443 real-traffic

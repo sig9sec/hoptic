@@ -13,6 +13,12 @@
 # [web]
 # listen = "127.0.0.1:7700"
 
+# Analysis tuning: how many consecutive rounds a pattern (route change,
+# latency shift, silence, unreachability) must hold before it becomes an
+# event. Changing this needs a restart.
+# [analyze]
+# rounds = 3
+
 # MaxMind account id and license key. Both are required to download GeoLite2.
 # Without this section, hoptic still records paths and reverse DNS.
 # [geo]

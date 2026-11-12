@@ -22,6 +22,7 @@
         <nav id="view-switch" hidden>
           <button type="button" data-view="table">table</button>
           <button type="button" data-view="map">map</button>
+          <button type="button" data-view="events">events</button>
         </nav>
         <section id="table-section">
           <h2>hops</h2>
@@ -43,6 +44,15 @@
             nodes = placement fails the speed-of-light check &nbsp;·&nbsp;
             click a hop to highlight its table row
           </p>
+        </section>
+        <section id="events-section" hidden>
+          <div class="feed-header">
+            <label>
+              <input type="checkbox" id="events-filter" />
+              only the selected target
+            </label>
+          </div>
+          <div id="event-feed" class="feed-wrap"></div>
         </section>
       </main>
     </div>

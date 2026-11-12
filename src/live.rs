@@ -114,18 +114,37 @@ pub struct LiveHop {
     pub longitude: Option<f64>,
 }
 
+/// One analysis event, as the UI receives it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct EventInfo {
+    pub id: i64,
+    pub at_ms: i64,
+    pub severity: String,
+    pub kind: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Wire identity of the target, `None` for global events.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+}
+
 /// A WebSocket message from server to client.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WsOut {
-    /// The full state: every target with its recent rounds. Sent on connect
-    /// and whenever the target list changes (SIGHUP).
+    /// The full state: every target with its recent rounds plus recent
+    /// events. Sent on connect and whenever the target list changes
+    /// (SIGHUP).
     Snapshot {
         now_ms: i64,
         targets: Vec<SnapshotTarget>,
+        events: Vec<EventInfo>,
     },
     /// One stored round for a known target.
     Round { target_id: String, round: LiveRound },
+    /// One analysis event.
+    Event { event: EventInfo },
 }
 
 /// A target plus its rounds, oldest first.
@@ -139,6 +158,7 @@ pub struct SnapshotTarget {
 #[derive(Debug, Default)]
 pub struct LiveState {
     targets: Vec<LiveTarget>,
+    events: std::collections::VecDeque<EventInfo>,
 }
 
 #[derive(Debug)]
@@ -214,6 +234,22 @@ impl LiveState {
         }
     }
 
+    /// Append an event to the feed, keeping the last `crate::analyze::EVENT_RING`.
+    pub fn push_event(&mut self, event: EventInfo) {
+        self.events.push_back(event);
+        while self.events.len() > crate::analyze::EVENT_RING {
+            self.events.pop_front();
+        }
+    }
+
+    /// Seed the feed with events read from the store after a restart.
+    pub fn attach_events(&mut self, mut events: Vec<EventInfo>) {
+        if self.events.is_empty() {
+            events.reverse(); // newest first from the store, oldest first here
+            self.events = events.into();
+        }
+    }
+
     /// The full snapshot message for a new UI connection.
     pub fn snapshot(&self) -> WsOut {
         WsOut::Snapshot {
@@ -226,6 +262,7 @@ impl LiveState {
                     rounds: target.rounds.iter().cloned().collect(),
                 })
                 .collect(),
+            events: self.events.iter().cloned().collect(),
         }
     }
 
