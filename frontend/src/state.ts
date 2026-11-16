@@ -92,6 +92,12 @@ class Store {
     }
     probe.done = true;
     probe.error = error ?? undefined;
+    // Keep the session list short: drop the oldest finished probes.
+    while (this.probes.size > 10) {
+      const oldestDone = [...this.probes.keys()].find((id) => this.probes.get(id)?.done);
+      if (oldestDone === undefined) break;
+      this.probes.delete(oldestDone);
+    }
     this.emit();
   }
 

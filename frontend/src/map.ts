@@ -80,7 +80,9 @@ export function createMap(callbacks: MapCallbacks): MapHandle {
     zoom: 3,
     attributionControl: { compact: true },
   });
-  map.on("mousemove", () => callbacks.onHover(null, 0, 0));
+  // deck.gl hides the tooltip when the pointer is over empty map; this
+  // covers leaving the map entirely.
+  el.addEventListener("mouseleave", () => callbacks.onHover(null, 0, 0));
 
   const overlay = new MapboxOverlay({ layers: [] });
   map.addControl(overlay);

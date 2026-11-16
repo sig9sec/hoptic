@@ -37,6 +37,7 @@ type View = "table" | "map" | "events" | "probe";
 let view: View = "table";
 let mapHandle: MapHandle | null = null;
 let highlightedTtl: number | null = null;
+let lastScrolledTtl: number | null = null;
 let activeProbe: string | null = null;
 /** Replay window per target id, fetched from /api/rounds. */
 let replayRounds: Round[] | null = null;
@@ -96,12 +97,15 @@ async function switchView(next: View): Promise<void> {
 }
 
 function applyRowHighlight(): void {
+  const changed = highlightedTtl !== lastScrolledTtl;
   for (const row of hopTable.querySelectorAll("tr[data-ttl]")) {
     const ttl = Number(row.getAttribute("data-ttl"));
     const selected = ttl === highlightedTtl;
     row.classList.toggle("highlighted", selected);
-    if (selected) row.scrollIntoView({ block: "nearest" });
+    // Scroll only when the highlight moves, not on every live re-render.
+    if (selected && changed) row.scrollIntoView({ block: "nearest" });
   }
+  lastScrolledTtl = highlightedTtl;
 }
 
 function hookRowClicks(): void {
@@ -144,6 +148,20 @@ function renderSidebar(): void {
     return button;
   });
   targetList.replaceChildren(...items);
+}
+
+/** Per-second refresh of just the freshness text and health dots. */
+function tickSidebar(): void {
+  const buttons = targetList.querySelectorAll("button.target");
+  store.targets.forEach((target, index) => {
+    const button = buttons[index];
+    if (!button) return;
+    const meta = button.querySelector(".target-meta");
+    if (meta) meta.textContent = sidebarMeta(target);
+    const dot = button.querySelector(".dot");
+    if (dot) dot.className = `dot ${health(target)}`;
+  });
+  connDot.className = `dot ${store.connection}`;
 }
 
 function sidebarMeta(target: ClientTarget): string {
@@ -237,7 +255,8 @@ function replayLabel2(): string {
   const minutes = Number(replaySlider.value);
   if (minutes === 0) return "now";
   if (minutes < 60) return `${minutes}m back`;
-  return `${Math.floor(minutes / 60)}h ${minutes % 60}m back`;
+  if (minutes < 1440) return `${Math.floor(minutes / 60)}h ${minutes % 60}m back`;
+  return `${Math.floor(minutes / 1440)}d ${Math.floor((minutes % 1440) / 60)}h back`;
 }
 
 function scheduleReplayFetch(): void {
@@ -330,8 +349,10 @@ replaySlider.addEventListener("input", () => {
 });
 
 store.subscribe(render);
-// Times ("12s ago") go stale between rounds, so refresh the sidebar cheaply.
-window.setInterval(renderSidebar, 1000);
+// Times ("12s ago") go stale between rounds. Update only the text and the
+// health dots, so a full sidebar rebuild (which would drop hover and focus
+// state) happens only when the target list actually changes.
+window.setInterval(tickSidebar, 1000);
 // The heatmap sizes itself to its container.
 window.addEventListener("resize", () => {
   if (view === "table") renderMain();
