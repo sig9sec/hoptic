@@ -47,6 +47,25 @@ export interface EventInfo {
   target_id?: string;
 }
 
+export interface RouteRun {
+  hash: string;
+  start_ms: number;
+  end_ms: number;
+  rounds: number;
+  hop_count: number;
+}
+
+export interface HopSeriesPoint {
+  addr: string;
+  hour_ms: number;
+  samples: number;
+  timeouts: number;
+  p50_us: number | null;
+  p95_us: number | null;
+  p99_us: number | null;
+  jitter_us: number | null;
+}
+
 export type ServerMessage =
   | { type: "snapshot"; now_ms: number; targets: SnapshotTarget[]; events: EventInfo[] }
   | { type: "round"; target_id: string; round: Round }

@@ -22,6 +22,7 @@ use crate::analyze::Analyzer;
 use crate::config::{Config, TargetConfig, TargetKey};
 use crate::enrich::{Enricher, HopEnrichment};
 use crate::live::{EventInfo, LiveRound, LiveState, RING_ROUNDS, TargetInfo, WsOut};
+use crate::notify::Notice;
 use crate::probe::{self, ProbeConfig, ProbeProtocol};
 use crate::resolve;
 use crate::store::{CompletedRound, Store};
@@ -101,6 +102,7 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
     let retention = config.retention;
     let writer_live = Arc::clone(&live);
     let analyze_rounds = config.analyze.consecutive_rounds;
+    let notify_tx = crate::notify::spawn(config.notify.clone());
     let writer = thread::Builder::new()
         .name("hoptic-store".to_string())
         .spawn(move || {
@@ -114,6 +116,7 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
                 writer_live,
                 events,
                 analyze_rounds,
+                notify_tx,
             )
         })
         .context("spawn store thread")?;
@@ -224,11 +227,12 @@ fn writer_loop(
     live: Arc<Mutex<LiveState>>,
     events: broadcast::Sender<String>,
     analyze_rounds: usize,
+    notify: Option<SyncSender<Notice>>,
 ) -> anyhow::Result<()> {
     let mut enricher = Enricher::open(&city_path, &asn_path);
     let mut analyzer = Analyzer::new(analyze_rounds);
     let mut last_maintain = Instant::now();
-    if let Err(err) = store.maintain(now_ms(), retention) {
+    if let Err(err) = store.maintain(crate::live::now_ms(), retention) {
         tracing::error!("retention failed: {err}");
     }
     loop {
@@ -240,6 +244,7 @@ fn writer_loop(
                     &mut analyzer,
                     &live,
                     &events,
+                    &notify,
                     msg,
                 );
             }
@@ -252,19 +257,20 @@ fn writer_loop(
                 &mut analyzer,
                 &live,
                 &events,
+                &notify,
                 msg,
             ),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
         if last_maintain.elapsed() >= Duration::from_secs(10 * 60) {
-            if let Err(err) = store.maintain(now_ms(), retention) {
+            if let Err(err) = store.maintain(crate::live::now_ms(), retention) {
                 tracing::error!("retention failed: {err}");
             }
             last_maintain = Instant::now();
         }
     }
-    if let Err(err) = store.maintain(now_ms(), retention) {
+    if let Err(err) = store.maintain(crate::live::now_ms(), retention) {
         tracing::error!("retention failed: {err}");
     }
     Ok(())
@@ -276,10 +282,13 @@ fn apply_writer_msg(
     analyzer: &mut Analyzer,
     live: &Arc<Mutex<LiveState>>,
     events: &broadcast::Sender<String>,
+    notify: &Option<SyncSender<Notice>>,
     msg: WriterMsg,
 ) {
     match msg {
-        WriterMsg::Round(report) => store_report(store, enricher, analyzer, live, events, report),
+        WriterMsg::Round(report) => {
+            store_report(store, enricher, analyzer, live, events, notify, report)
+        }
         WriterMsg::ProbeFailed(failure) => {
             let target_id =
                 crate::live::identity(&failure.host, failure.protocol.as_str(), failure.port);
@@ -293,11 +302,12 @@ fn apply_writer_msg(
                 store,
                 live,
                 events,
+                notify,
                 &failure.host,
                 failure.protocol.as_str(),
                 failure.port,
                 new_events,
-                now_ms(),
+                crate::live::now_ms(),
             );
         }
         WriterMsg::Targets(infos) => {
@@ -362,6 +372,7 @@ fn store_report(
     analyzer: &mut Analyzer,
     live: &Arc<Mutex<LiveState>>,
     bus: &broadcast::Sender<String>,
+    notify: &Option<SyncSender<Notice>>,
     report: RoundReport,
 ) {
     let enrichment: Vec<HopEnrichment> = report
@@ -403,7 +414,7 @@ fn store_report(
         publish(bus, json);
     }
 
-    let at_ms = unix_ms(record.completed_at);
+    let at_ms = crate::live::unix_ms(record.completed_at);
     let events = analyzer.on_round(
         &target_id,
         &record.host,
@@ -415,6 +426,7 @@ fn store_report(
         store,
         live,
         bus,
+        notify,
         &record.host,
         record.protocol.as_str(),
         record.port,
@@ -422,13 +434,13 @@ fn store_report(
         at_ms,
     );
 }
-
-/// Store, publish, and broadcast analysis events for one target.
+/// Store, publish, broadcast, and notify analysis events for one target.
 #[allow(clippy::too_many_arguments)]
 fn dispatch_events(
     store: &mut Store,
     live: &Arc<Mutex<LiveState>>,
     bus: &broadcast::Sender<String>,
+    notify: &Option<SyncSender<Notice>>,
     host: &str,
     protocol: &str,
     port: u16,
@@ -453,6 +465,17 @@ fn dispatch_events(
                 lock_live(live).push_event(info.clone());
                 if let Ok(json) = serde_json::to_string(&WsOut::Event { event: info }) {
                     publish(bus, json);
+                }
+                // Notifications are best-effort: a full channel (slow
+                // webhook) drops rather than blocking round storage.
+                if let Some(tx) = notify {
+                    let _ = tx.try_send(Notice {
+                        severity: event.severity,
+                        kind: event.kind,
+                        host: host.to_string(),
+                        message: event.message.clone(),
+                        at_ms,
+                    });
                 }
             }
             Err(err) => tracing::error!(target = %host, "event insert failed: {err}"),
@@ -690,19 +713,6 @@ fn probe_loop(
     }
 }
 
-fn unix_ms(time: SystemTime) -> i64 {
-    i64::try_from(
-        time.duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis(),
-    )
-    .unwrap_or(i64::MAX)
-}
-
-fn now_ms() -> i64 {
-    unix_ms(SystemTime::now())
-}
-
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(message) = payload.downcast_ref::<&str>() {
         (*message).to_string()
@@ -839,6 +849,7 @@ mod tests {
             &mut analyzer,
             &live,
             &events,
+            &None,
             WriterMsg::Targets(infos.clone()),
         );
         let snapshot = rx.try_recv().expect("target list is broadcast");
@@ -850,6 +861,7 @@ mod tests {
             &mut analyzer,
             &live,
             &events,
+            &None,
             WriterMsg::Round(report("1.1.1.1", [1, 1, 1, 1], 12)),
         );
         assert_eq!(store.round_count().unwrap(), 1);
@@ -875,6 +887,7 @@ mod tests {
             &mut fresh_analyzer,
             &restarted,
             &events,
+            &None,
             WriterMsg::Targets(infos),
         );
         let WsOut::Snapshot { targets, .. } = restarted.lock().unwrap().snapshot() else {
@@ -902,6 +915,7 @@ mod tests {
             &mut analyzer,
             &live,
             &events,
+            &None,
             WriterMsg::Targets(infos),
         );
         rx.try_recv().expect("snapshot");
@@ -913,6 +927,7 @@ mod tests {
                 &mut analyzer,
                 &live,
                 &events,
+                &None,
                 WriterMsg::Round(blackout("1.1.1.1", [1, 1, 1, 1], i)),
             );
             let round = rx.try_recv().expect("round is broadcast");
@@ -942,6 +957,7 @@ mod tests {
             &mut fresh_analyzer,
             &restarted,
             &events,
+            &None,
             WriterMsg::Targets(vec![TargetInfo::from_config(&target("1.1.1.1"))]),
         );
         let snapshot = restarted.lock().unwrap().snapshot_json();
@@ -998,6 +1014,7 @@ mod tests {
             &mut analyzer,
             &live,
             &events,
+            &None,
             WriterMsg::Targets(infos),
         );
         rx.try_recv().expect("snapshot");
@@ -1009,6 +1026,7 @@ mod tests {
                 &mut analyzer,
                 &live,
                 &events,
+                &None,
                 WriterMsg::ProbeFailed(ProbeFailure {
                     host: "1.1.1.1".to_string(),
                     protocol: ProbeProtocol::Icmp,
@@ -1028,6 +1046,7 @@ mod tests {
             &mut analyzer,
             &live,
             &events,
+            &None,
             WriterMsg::Round(report("1.1.1.1", [1, 1, 1, 1], 12)),
         );
         let _round = rx.try_recv().expect("round is broadcast");
@@ -1051,6 +1070,7 @@ mod tests {
             &mut analyzer,
             &live,
             &events,
+            &None,
             WriterMsg::Targets(infos.clone()),
         );
         rx.try_recv().expect("snapshot");
@@ -1060,6 +1080,7 @@ mod tests {
             &mut analyzer,
             &live,
             &events,
+            &None,
             WriterMsg::Round(report("1.1.1.1", [1, 1, 1, 1], 12)),
         );
         rx.try_recv().expect("round");
@@ -1072,12 +1093,52 @@ mod tests {
             &mut restarted,
             &live2,
             &events,
+            &None,
             WriterMsg::Targets(infos),
         );
         assert!(
             restarted.has_state(&crate::live::identity("1.1.1.1", "icmp", 0)),
             "the analyzer adopts the stored path as its reference"
         );
+    }
+
+    /// Events reach the notification channel with their target attached.
+    #[test]
+    fn dispatched_events_reach_the_notify_channel() {
+        use std::sync::mpsc::sync_channel;
+        let mut store = Store::open_in_memory().unwrap();
+        let mut enricher = Enricher::empty();
+        let mut analyzer = Analyzer::new(3);
+        let live = Arc::new(Mutex::new(LiveState::new()));
+        let (events, _rx) = broadcast::channel::<String>(4);
+        let (ntx, nrx) = sync_channel(4);
+        let notify = Some(ntx);
+
+        apply_writer_msg(
+            &mut store,
+            &mut enricher,
+            &mut analyzer,
+            &live,
+            &events,
+            &notify,
+            WriterMsg::Targets(vec![TargetInfo::from_config(&target("1.1.1.1"))]),
+        );
+        for i in 0..3 {
+            apply_writer_msg(
+                &mut store,
+                &mut enricher,
+                &mut analyzer,
+                &live,
+                &events,
+                &notify,
+                WriterMsg::Round(blackout("1.1.1.1", [1, 1, 1, 1], i)),
+            );
+        }
+        let notice = nrx.try_recv().expect("the event reached the notifier");
+        assert_eq!(notice.kind, "unreachable");
+        assert_eq!(notice.severity, crate::analyze::Severity::Critical);
+        assert_eq!(notice.host, "1.1.1.1");
+        assert!(notice.message.contains("not answered"));
     }
 
     #[test]

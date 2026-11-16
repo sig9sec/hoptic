@@ -189,6 +189,16 @@ loopback because the UI has no authentication).
   iteration does not rebuild hoptic.
 - `GET /api/targets` - the full live snapshot as JSON (same payload the
   WebSocket sends on connect).
+- `GET /api/rounds?target=&until=&limit=` - stored rounds for replay.
+- `GET /api/routes?target=` - consecutive runs of an unchanged path, the
+  route history strip.
+- `GET /api/hopseries?target=&hours=` - hourly per-hop aggregates for the
+  long-term charts.
+- `POST /api/probe` - run an ad-hoc single-shot trace to any host, results
+  streamed on the same WebSocket.
+- `GET /metrics` - Prometheus exposition (round counters, destination
+  reachability and RTT quantiles per target, event counters, process
+  memory). Unconditional: it is loopback-bound like the rest of the UI.
 - `GET /basemap/world.pmtiles` - the embedded basemap, with 206 range
   replies.
 - `GET /ws` - WebSocket. Messages are JSON, tagged with `type`:

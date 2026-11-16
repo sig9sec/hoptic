@@ -256,6 +256,94 @@ body {
   border-color: var(--accent);
 }
 
+/* route strip and charts */
+
+.route-strip-wrap {
+  margin-top: 10px;
+  min-height: 10px;
+}
+
+.route-strip {
+  position: relative;
+  height: 14px;
+  border-radius: 5px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.route-run {
+  position: absolute;
+  top: 1px;
+  bottom: 1px;
+  border: 0;
+  border-radius: 3px;
+  background: hsl(var(--run-hue, 200) 45% 38%);
+  cursor: pointer;
+  padding: 0;
+}
+
+.route-run:hover {
+  background: hsl(var(--run-hue, 200) 60% 55%);
+}
+
+.charts {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel);
+  padding: 10px 12px;
+}
+
+.charts-bar {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+
+.charts-bar button {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  padding: 3px 10px;
+  cursor: pointer;
+}
+
+.charts-bar button.selected {
+  background: var(--panel-2);
+  color: var(--text);
+}
+
+.charts-canvas {
+  display: block;
+  width: 100%;
+}
+
+.charts-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin-top: 8px;
+  font-family: ui-monospace, monospace;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.legend-item .swatch {
+  width: 12px;
+  height: 3px;
+  border-radius: 2px;
+  display: inline-block;
+}
+
 /* event feed */
 
 .feed-header {

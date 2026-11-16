@@ -4,6 +4,7 @@
 
 import { renderHeatmap } from "./heatmap";
 import { renderFeed } from "./events";
+import { renderStrip, createCharts } from "./charts";
 import type { MapHandle } from "./map";
 import { ClientTarget, connect, store } from "./state";
 import { renderTable } from "./table";
@@ -32,10 +33,13 @@ const probeTable = document.getElementById("probe-table") as HTMLElement;
 const replayToggle = document.getElementById("replay-toggle") as HTMLInputElement;
 const replaySlider = document.getElementById("replay-slider") as HTMLInputElement;
 const replayLabel = document.getElementById("replay-label") as HTMLElement;
+const routeStrip = document.getElementById("route-strip") as HTMLElement;
+const chartsSection = document.getElementById("charts-section") as HTMLElement;
 
-type View = "table" | "map" | "events" | "probe";
+type View = "table" | "map" | "events" | "probe" | "charts";
 let view: View = "table";
 let mapHandle: MapHandle | null = null;
+let chartsHandle: ReturnType<typeof createCharts> | null = null;
 let highlightedTtl: number | null = null;
 let lastScrolledTtl: number | null = null;
 let activeProbe: string | null = null;
@@ -80,6 +84,7 @@ async function switchView(next: View): Promise<void> {
   mapSection.hidden = view !== "map";
   eventsSection.hidden = view !== "events";
   probeSection.hidden = view !== "probe";
+  chartsSection.hidden = view !== "charts";
   if (view === "map") {
     const map = await ensureMap();
     map.setVisible(true);
@@ -94,6 +99,18 @@ async function switchView(next: View): Promise<void> {
   if (view === "probe") {
     renderProbe();
   }
+  if (view === "charts") {
+    const target = store.selectedTarget();
+    if (target) refreshCharts(target.id);
+  }
+}
+
+function refreshCharts(targetId: string): void {
+  if (!chartsHandle) {
+    chartsHandle = createCharts(tooltip);
+    chartsSection.appendChild(chartsHandle.el);
+  }
+  chartsHandle.refresh(targetId);
 }
 
 function applyRowHighlight(): void {
@@ -199,6 +216,16 @@ function renderMain(): void {
   if (view === "map" && mapHandle) mapHandle.setPath(target.id, target.rounds);
   if (view === "events") renderFeed(eventFeed, eventsFilter.checked);
   if (view === "probe") renderProbe();
+  if (view === "charts" && chartsHandle) chartsHandle.refresh(target.id);
+  void renderStrip(routeStrip, target.id, jumpReplayTo);
+}
+
+/** Replay the window ending at `untilMs` (strip clicks). */
+function jumpReplayTo(untilMs: number): void {
+  const minutesBack = Math.round((Date.now() - untilMs) / 60_000);
+  replayToggle.checked = true;
+  replaySlider.value = String(Math.min(Math.max(minutesBack, 0), 10_080));
+  scheduleReplayFetch();
 }
 
 // --- ad-hoc probe ---

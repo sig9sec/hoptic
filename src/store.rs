@@ -64,6 +64,29 @@ pub struct HourlyAgg {
     pub jitter_us: Option<i64>,
 }
 
+/// One run of an unchanged route, for the history strip.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RouteRun {
+    pub hash: String,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub rounds: u32,
+    pub hop_count: u8,
+}
+
+/// One hourly aggregate of one hop address, for the long-term charts.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct HopSeriesPoint {
+    pub addr: String,
+    pub hour_ms: i64,
+    pub samples: i64,
+    pub timeouts: i64,
+    pub p50_us: Option<i64>,
+    pub p95_us: Option<i64>,
+    pub p99_us: Option<i64>,
+    pub jitter_us: Option<i64>,
+}
+
 impl Store {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         if let Some(parent) = path.parent() {
@@ -288,6 +311,91 @@ impl Store {
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().context("load events")
+    }
+
+    /// Consecutive runs of the same route, newest last: the material for
+    /// the route history strip. A recurring path appears as separate runs.
+    pub fn route_runs(
+        &self,
+        host: &str,
+        protocol: &str,
+        port: u16,
+        limit_rounds: usize,
+    ) -> anyhow::Result<Vec<RouteRun>> {
+        let target_id: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM targets WHERE host = ?1 AND protocol = ?2 AND port = ?3",
+                params![host, protocol, port],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("find target")?;
+        let Some(target_id) = target_id else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT completed_at, route_hash, hop_count FROM rounds
+             WHERE target_id = ?1 ORDER BY id DESC LIMIT ?2",
+        )?;
+        let mut rows: Vec<(i64, String, i64)> = stmt
+            .query_map(
+                params![target_id, i64::try_from(limit_rounds).unwrap_or(i64::MAX)],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?
+            .collect::<Result<Vec<_>, _>>()
+            .context("load routes")?;
+        rows.reverse();
+        let mut runs: Vec<RouteRun> = Vec::new();
+        for (at, hash, hop_count) in rows {
+            match runs.last_mut() {
+                Some(run) if run.hash == hash => {
+                    run.end_ms = at;
+                    run.rounds += 1;
+                }
+                _ => runs.push(RouteRun {
+                    hash,
+                    start_ms: at,
+                    end_ms: at,
+                    rounds: 1,
+                    hop_count: hop_count.min(u8::MAX as i64) as u8,
+                }),
+            }
+        }
+        Ok(runs)
+    }
+
+    /// Hourly per-hop aggregates for the long-term charts, oldest first.
+    pub fn hop_series(
+        &self,
+        host: &str,
+        protocol: &str,
+        port: u16,
+        since_ms: i64,
+    ) -> anyhow::Result<Vec<HopSeriesPoint>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT a.addr, a.hour, a.samples, a.timeouts, a.p50_us, a.p95_us, a.p99_us, a.jitter_us
+             FROM agg_hourly a
+             JOIN targets t ON t.id = a.target_id
+             WHERE t.host = ?1 AND t.protocol = ?2 AND t.port = ?3 AND a.hour >= ?4
+             ORDER BY a.addr, a.hour",
+        )?;
+        let rows = stmt
+            .query_map(params![host, protocol, port, since_ms], |row| {
+                Ok(HopSeriesPoint {
+                    addr: row.get(0)?,
+                    hour_ms: row.get(1)?,
+                    samples: row.get(2)?,
+                    timeouts: row.get(3)?,
+                    p50_us: row.get(4)?,
+                    p95_us: row.get(5)?,
+                    p99_us: row.get(6)?,
+                    jitter_us: row.get(7)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()
+            .context("load hop series")?;
+        Ok(rows)
     }
 
     pub fn insert_round(&mut self, round: &CompletedRound) -> anyhow::Result<i64> {
@@ -1179,6 +1287,83 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "unknown identity hydrates empty"
+        );
+    }
+
+    #[test]
+    fn route_runs_collapse_consecutive_rounds_of_the_same_path() {
+        let mut store = Store::open_in_memory().unwrap();
+        let path_a = vec![hop(1, Some(addr([192, 168, 0, 1])), Some(1))];
+        let path_b = vec![
+            hop(1, Some(addr([192, 168, 0, 1])), Some(1)),
+            hop(2, Some(addr([1, 1, 1, 1])), Some(9)),
+        ];
+        for i in 0..2 {
+            store
+                .insert_round(&completed(
+                    1_700_000_000_000 + i * 30_000,
+                    path_a.clone(),
+                    vec![enrichment(None)],
+                ))
+                .unwrap();
+        }
+        store
+            .insert_round(&completed(
+                1_700_000_000_000 + 2 * 30_000,
+                path_b.clone(),
+                vec![enrichment(None), enrichment(None)],
+            ))
+            .unwrap();
+        for i in 3..5 {
+            store
+                .insert_round(&completed(
+                    1_700_000_000_000 + i * 30_000,
+                    path_b.clone(),
+                    vec![enrichment(None), enrichment(None)],
+                ))
+                .unwrap();
+        }
+        let runs = store.route_runs("1.1.1.1", "icmp", 0, 100).unwrap();
+        assert_eq!(runs.len(), 2, "a recurring path is a separate run");
+        assert_eq!(runs[0].rounds, 2);
+        assert_eq!(runs[0].hop_count, 1);
+        assert_eq!(runs[1].rounds, 3);
+        assert_eq!(runs[1].hop_count, 2);
+        assert!(runs[0].end_ms < runs[1].start_ms);
+        assert_eq!(
+            store.route_runs("9.9.9.9", "icmp", 0, 10).unwrap().len(),
+            0,
+            "unknown identity is empty"
+        );
+    }
+
+    #[test]
+    fn hop_series_reads_the_hourly_aggregates() {
+        let hour = 3_600_000_000;
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .insert_round(&completed(
+                hour + 1_000,
+                vec![
+                    hop(1, Some(addr([192, 168, 0, 1])), Some(1)),
+                    hop(2, Some(addr([1, 1, 1, 1])), Some(10)),
+                ],
+                vec![enrichment(None), enrichment(Some(13335))],
+            ))
+            .unwrap();
+        store
+            .maintain(hour + HOUR_MS + 1, Duration::from_secs(7 * 24 * 60 * 60))
+            .unwrap();
+        let points = store.hop_series("1.1.1.1", "icmp", 0, hour - 1).unwrap();
+        assert_eq!(points.len(), 2);
+        assert_eq!(points[0].addr, "1.1.1.1");
+        assert_eq!(points[0].p50_us, Some(10_000));
+        // a window that starts after the data is empty
+        assert!(
+            store
+                .hop_series("1.1.1.1", "icmp", 0, hour + 2 * HOUR_MS)
+                .unwrap()
+                .is_empty()
         );
     }
 

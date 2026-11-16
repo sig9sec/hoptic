@@ -10,6 +10,7 @@ use std::time::Duration;
 use anyhow::{Context, anyhow};
 use serde::Deserialize;
 
+use crate::analyze::Severity;
 use crate::duration;
 use crate::probe::{self, ProbeProtocol};
 use crate::resolve::AddressFamily;
@@ -28,6 +29,7 @@ pub struct Config {
     pub retention: Duration,
     pub web: WebConfig,
     pub analyze: AnalyzeConfig,
+    pub notify: crate::notify::NotifyConfig,
     pub geo: Option<GeoCredentials>,
     pub targets: Vec<TargetConfig>,
 }
@@ -66,6 +68,7 @@ impl std::fmt::Debug for Config {
             .field("retention", &self.retention)
             .field("web", &self.web)
             .field("analyze", &self.analyze)
+            .field("notify", &self.notify)
             .field("geo", &self.geo)
             .field("targets", &self.targets)
             .finish()
@@ -199,6 +202,7 @@ pub fn parse(text: &str) -> anyhow::Result<Config> {
                 None => 3,
             },
         },
+        notify: build_notify(file.notify)?,
         geo: match file.geo {
             Some(geo) => Some(build_geo(geo)?),
             None => None,
@@ -227,6 +231,57 @@ fn build_geo(geo: FileGeo) -> anyhow::Result<GeoCredentials> {
         account_id,
         license_key,
     })
+}
+
+/// Notification channels. Local desktop popups are on by default and
+/// degrade to nothing when no notification daemon is available; the
+/// webhook and ntfy channels are opt-in. Changing any of it needs a
+/// restart, like the rest of [notify].
+fn build_notify(notify: Option<FileNotify>) -> anyhow::Result<crate::notify::NotifyConfig> {
+    let mut config = crate::notify::NotifyConfig::default();
+    let Some(notify) = notify else {
+        return Ok(config);
+    };
+    if let Some(local) = notify.local {
+        if let Some(enabled) = local.enabled {
+            config.local.enabled = enabled;
+        }
+        if let Some(raw) = local.min_severity.as_deref() {
+            config.local.min_severity = parse_severity(raw, "notify.local.min_severity")?;
+        }
+    }
+    if let Some(webhook) = notify.webhook {
+        config.webhook.enabled = webhook.enabled.unwrap_or_else(|| webhook.url.is_some());
+        if let Some(url) = webhook.url.filter(|url| !url.trim().is_empty()) {
+            config.webhook.url = url;
+        } else if config.webhook.enabled {
+            anyhow::bail!("notify.webhook is enabled but has no url");
+        }
+        config.webhook.bearer_token = webhook.bearer_token;
+        if let Some(raw) = webhook.min_severity.as_deref() {
+            config.webhook.min_severity = parse_severity(raw, "notify.webhook.min_severity")?;
+        }
+    }
+    if let Some(ntfy) = notify.ntfy {
+        config.ntfy.enabled = ntfy.enabled.unwrap_or_else(|| ntfy.topic.is_some());
+        if let Some(url) = ntfy.url.filter(|url| !url.trim().is_empty()) {
+            config.ntfy.url = url;
+        }
+        if let Some(topic) = ntfy.topic.filter(|topic| !topic.trim().is_empty()) {
+            config.ntfy.topic = topic;
+        } else if config.ntfy.enabled {
+            anyhow::bail!("notify.ntfy is enabled but has no topic");
+        }
+        if let Some(raw) = ntfy.min_severity.as_deref() {
+            config.ntfy.min_severity = parse_severity(raw, "notify.ntfy.min_severity")?;
+        }
+    }
+    Ok(config)
+}
+
+fn parse_severity(raw: &str, field: &str) -> anyhow::Result<Severity> {
+    Severity::parse(raw)
+        .ok_or_else(|| anyhow::anyhow!("{field}: expected info, warning, or critical, got {raw:?}"))
 }
 
 fn require_nonempty(value: &str, field: &str) -> anyhow::Result<String> {
@@ -377,6 +432,7 @@ struct FileConfig {
     probe: Option<FileProbe>,
     web: Option<FileWeb>,
     analyze: Option<FileAnalyze>,
+    notify: Option<FileNotify>,
     #[serde(default)]
     targets: Vec<FileTarget>,
 }
@@ -409,6 +465,39 @@ struct FileWeb {
 #[serde(deny_unknown_fields)]
 struct FileAnalyze {
     rounds: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileNotify {
+    local: Option<FileNotifyLocal>,
+    webhook: Option<FileNotifyWebhook>,
+    ntfy: Option<FileNotifyNtfy>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileNotifyLocal {
+    enabled: Option<bool>,
+    min_severity: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileNotifyWebhook {
+    enabled: Option<bool>,
+    url: Option<String>,
+    bearer_token: Option<String>,
+    min_severity: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileNotifyNtfy {
+    enabled: Option<bool>,
+    url: Option<String>,
+    topic: Option<String>,
+    min_severity: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -538,6 +627,73 @@ mod tests {
                 "rounds = {bad} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn notify_defaults_to_local_only_and_parses_channels() {
+        let config = parse(
+            r#"
+            [[targets]]
+            host = "1.1.1.1"
+            "#,
+        )
+        .unwrap();
+        assert!(config.notify.local.enabled);
+        assert_eq!(config.notify.local.min_severity, Severity::Warning);
+        assert!(!config.notify.webhook.enabled);
+        assert!(!config.notify.ntfy.enabled);
+
+        let config = parse(
+            r#"
+            [notify.local]
+            min_severity = "info"
+            [notify.webhook]
+            url = "https://example.org/hook"
+            bearer_token = "secret"
+            min_severity = "critical"
+            [notify.ntfy]
+            topic = "hoptic-alerts"
+            [[targets]]
+            host = "1.1.1.1"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.notify.local.min_severity, Severity::Info);
+        assert!(config.notify.webhook.enabled);
+        assert_eq!(config.notify.webhook.url, "https://example.org/hook");
+        assert_eq!(config.notify.webhook.min_severity, Severity::Critical);
+        assert!(config.notify.ntfy.enabled);
+        assert_eq!(config.notify.ntfy.topic, "hoptic-alerts");
+        assert_eq!(config.notify.ntfy.url, "https://ntfy.sh");
+
+        // enabled channels need their destination
+        for (broken, channel) in [
+            ("[notify.webhook]\nenabled = true", "webhook"),
+            ("[notify.ntfy]\nenabled = true", "ntfy"),
+        ] {
+            assert!(
+                parse(&format!(
+                    r#"
+                    {broken}
+                    [[targets]]
+                    host = "1.1.1.1"
+                    "#
+                ))
+                .is_err(),
+                "{channel} without destination must be rejected"
+            );
+        }
+        assert!(
+            parse(
+                r#"
+            [notify.local]
+            min_severity = "loud"
+            [[targets]]
+            host = "1.1.1.1"
+            "#
+            )
+            .is_err()
+        );
     }
 
     #[test]

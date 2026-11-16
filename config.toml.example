@@ -19,6 +19,25 @@
 # [analyze]
 # rounds = 3
 
+# Event notifications. Local desktop popups are on by default (they need
+# a notification daemon like dunst; without one hoptic just skips them).
+# The webhook and ntfy channels are opt-in. Every channel filters by a
+# minimum severity: info, warning (default), or critical. Changing any of
+# this needs a restart.
+# [notify.local]
+# enabled = true
+# min_severity = "warning"
+
+# [notify.webhook]
+# url = "https://example.org/my-hook"
+# bearer_token = "optional-secret"
+# min_severity = "warning"
+
+# [notify.ntfy]
+# topic = "my-hoptic-alerts"
+# url = "https://ntfy.sh"   # or your own server
+# min_severity = "warning"
+
 # MaxMind account id and license key. Both are required to download GeoLite2.
 # Without this section, hoptic still records paths and reverse DNS.
 # [geo]

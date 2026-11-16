@@ -52,6 +52,22 @@ systemctl --user enable --now hoptic
 The unit assumes the config at `~/hoptic/config.toml`; edit the service file
 if yours lives elsewhere. Logs: `journalctl --user -u hoptic -f`.
 
+## Notifications
+
+Events can reach you outside the browser. All channels are configured in
+`config.toml` and filter by `min_severity` (default `warning`):
+
+- **Local popups** (`[notify.local]`, on by default) via `notify-send`.
+  They need a notification daemon (dunst, etc.); on a headless box hoptic
+  logs one warning and skips them.
+- **Webhook** (`[notify.webhook]`): POSTs
+  `{"severity","kind","target","message","at"}` as JSON, with an optional
+  `bearer_token`.
+- **ntfy** (`[notify.ntfy]`): pushes to a `topic` on ntfy.sh or your own
+  server, with severity mapped to ntfy priority.
+
+Notifications are best-effort and never delay round storage.
+
 ## Notes and limits
 
 - A rebuild replaces the binary and drops its file capability; re-run

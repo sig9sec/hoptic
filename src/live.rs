@@ -175,6 +175,10 @@ pub struct SnapshotTarget {
 pub struct LiveState {
     targets: Vec<LiveTarget>,
     events: std::collections::VecDeque<EventInfo>,
+    /// Counters for the /metrics endpoint. Reset on restart; counters,
+    /// not gauges, so scrapes see increases.
+    rounds_total: std::collections::HashMap<String, u64>,
+    events_total: std::collections::HashMap<(String, String), u64>,
 }
 
 #[derive(Debug)]
@@ -242,6 +246,7 @@ impl LiveState {
             .iter_mut()
             .find(|target| target.info.id == target_id)
         {
+            *self.rounds_total.entry(target_id.to_string()).or_insert(0) += 1;
             target.info.probed_addr = Some(round.probed_addr.clone());
             target.rounds.push_back(round);
             while target.rounds.len() > RING_ROUNDS {
@@ -252,6 +257,10 @@ impl LiveState {
 
     /// Append an event to the feed, keeping the last `crate::analyze::EVENT_RING`.
     pub fn push_event(&mut self, event: EventInfo) {
+        *self
+            .events_total
+            .entry((event.kind.clone(), event.severity.clone()))
+            .or_insert(0) += 1;
         self.events.push_back(event);
         while self.events.len() > crate::analyze::EVENT_RING {
             self.events.pop_front();
@@ -287,15 +296,93 @@ impl LiveState {
         serde_json::to_string(&self.snapshot())
             .unwrap_or_else(|_| r#"{"type":"snapshot","now_ms":0,"targets":[]}"#.to_string())
     }
+
+    /// Everything the /metrics endpoint needs, computed in one lock hold.
+    pub fn metrics_snapshot(&self) -> MetricsSnapshot {
+        let mut targets = Vec::with_capacity(self.targets.len());
+        for target in &self.targets {
+            let rounds: Vec<&LiveRound> = target.rounds.iter().collect();
+            let last = rounds.last().copied();
+            let mut dest_rtts: Vec<f64> = rounds
+                .iter()
+                .filter_map(|round| {
+                    round
+                        .hops
+                        .iter()
+                        .rev()
+                        .find(|hop| hop.destination)
+                        .and_then(|hop| hop.rtt_us)
+                })
+                .map(|us| us as f64 / 1000.0)
+                .collect();
+            dest_rtts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let reached = rounds.iter().filter(|round| round.target_found).count();
+            targets.push(TargetMetrics {
+                id: target.info.id.clone(),
+                rounds_total: self.rounds_total.get(&target.info.id).copied().unwrap_or(0),
+                last_round_ms: last.map(|round| round.completed_at_ms),
+                destination_reachable: last.is_some_and(|round| round.target_found),
+                hops: last.map(|round| round.hops.len()).unwrap_or(0),
+                dest_rtt_p50_ms: nearest_rank(&dest_rtts, 0.50),
+                dest_rtt_p95_ms: nearest_rank(&dest_rtts, 0.95),
+                loss_ratio: if rounds.is_empty() {
+                    f64::NAN
+                } else {
+                    1.0 - reached as f64 / rounds.len() as f64
+                },
+            });
+        }
+        MetricsSnapshot {
+            targets,
+            events: self
+                .events_total
+                .iter()
+                .map(|((kind, severity), count)| (kind.clone(), severity.clone(), *count))
+                .collect(),
+        }
+    }
 }
 
-fn unix_ms(time: std::time::SystemTime) -> i64 {
+fn nearest_rank(sorted: &[f64], p: f64) -> Option<f64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    let rank = (p * sorted.len() as f64).ceil() as usize;
+    Some(sorted[(rank.saturating_sub(1)).min(sorted.len() - 1)])
+}
+
+/// The /metrics view of the live state.
+#[derive(Debug)]
+pub struct MetricsSnapshot {
+    pub targets: Vec<TargetMetrics>,
+    /// (kind, severity, count)
+    pub events: Vec<(String, String, u64)>,
+}
+
+#[derive(Debug)]
+pub struct TargetMetrics {
+    pub id: String,
+    pub rounds_total: u64,
+    pub last_round_ms: Option<i64>,
+    pub destination_reachable: bool,
+    pub hops: usize,
+    pub dest_rtt_p50_ms: Option<f64>,
+    pub dest_rtt_p95_ms: Option<f64>,
+    pub loss_ratio: f64,
+}
+
+pub(crate) fn unix_ms(time: std::time::SystemTime) -> i64 {
     i64::try_from(
         time.duration_since(std::time::SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis(),
     )
     .unwrap_or(i64::MAX)
+}
+
+/// Milliseconds since the epoch for "now".
+pub(crate) fn now_ms() -> i64 {
+    unix_ms(std::time::SystemTime::now())
 }
 
 #[cfg(test)]

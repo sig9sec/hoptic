@@ -24,6 +24,7 @@
           <button type="button" data-view="map">map</button>
           <button type="button" data-view="events">events</button>
           <button type="button" data-view="probe">probe</button>
+          <button type="button" data-view="charts">charts</button>
         </nav>
         <section id="table-section">
           <h2>hops</h2>
@@ -36,6 +37,7 @@
             <span id="replay-label">now</span>
           </div>
           <div id="hop-table" class="table-wrap"></div>
+          <div id="route-strip" class="route-strip-wrap" title="route history: each block is one unchanged path; click to replay around it"></div>
         </section>
         <section id="heatmap-section">
           <h2>recent rounds</h2>
@@ -63,8 +65,8 @@
           </div>
           <div id="event-feed" class="feed-wrap"></div>
         </section>
-        <section id="probe-section" hidden>
-          <div class="probe-form">
+        <section id="charts-section" hidden></section>
+        <section id="probe-section" hidden>          <div class="probe-form">
             <input id="probe-host" placeholder="host or ip" autocomplete="off" />
             <select id="probe-protocol" title="protocol">
               <option value="icmp">icmp</option>

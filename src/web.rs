@@ -52,7 +52,10 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(index))
         .route("/api/targets", get(api_targets))
         .route("/api/rounds", get(api_rounds))
+        .route("/api/routes", get(api_routes))
+        .route("/api/hopseries", get(api_hopseries))
         .route("/api/probe", post(api_probe))
+        .route("/metrics", get(metrics))
         .route("/basemap/world.pmtiles", get(basemap))
         .route("/ws", get(ws_upgrade))
         .fallback(static_file)
@@ -97,6 +100,62 @@ fn split_identity(target: &str) -> Option<(String, String, u16)> {
     Some((host.to_string(), protocol.to_string(), port))
 }
 
+#[derive(Debug, Deserialize)]
+struct RoutesQuery {
+    /// Wire identity of the target: `host|protocol|port`.
+    target: String,
+    /// How many recent rounds the strip may compress (default 2000).
+    limit: Option<usize>,
+}
+
+/// The route history strip: consecutive runs of an unchanged path.
+async fn api_routes(State(state): State<AppState>, Query(query): Query<RoutesQuery>) -> Response {
+    let Some((host, protocol, port)) = split_identity(&query.target) else {
+        return (StatusCode::BAD_REQUEST, "target must be host|protocol|port").into_response();
+    };
+    let limit = query.limit.unwrap_or(2000).min(10_000);
+    let store = state.read.lock().expect("read store poisoned");
+    match store.route_runs(&host, &protocol, port, limit) {
+        Ok(runs) => (
+            [(header::CONTENT_TYPE, "application/json")],
+            [(header::CACHE_CONTROL, "no-store")],
+            serde_json::json!({ "runs": runs }).to_string(),
+        )
+            .into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct HopSeriesQuery {
+    /// Wire identity of the target: `host|protocol|port`.
+    target: String,
+    /// Window in hours, 1 to 168 (default 24).
+    hours: Option<i64>,
+}
+
+/// Long-term per-hop latency from the hourly aggregates.
+async fn api_hopseries(
+    State(state): State<AppState>,
+    Query(query): Query<HopSeriesQuery>,
+) -> Response {
+    let Some((host, protocol, port)) = split_identity(&query.target) else {
+        return (StatusCode::BAD_REQUEST, "target must be host|protocol|port").into_response();
+    };
+    let hours = query.hours.unwrap_or(24).clamp(1, 168);
+    let since = crate::live::now_ms() - hours * 3_600_000;
+    let store = state.read.lock().expect("read store poisoned");
+    match store.hop_series(&host, &protocol, port, since) {
+        Ok(points) => (
+            [(header::CONTENT_TYPE, "application/json")],
+            [(header::CACHE_CONTROL, "no-store")],
+            serde_json::json!({ "hours": hours, "points": points }).to_string(),
+        )
+            .into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")).into_response(),
+    }
+}
+
 async fn api_probe(
     State(state): State<AppState>,
     Json(request): Json<crate::adhoc::ProbeRequest>,
@@ -123,6 +182,110 @@ async fn api_probe(
             (status, err.to_string()).into_response()
         }
     }
+}
+
+/// Prometheus exposition of the live state. The endpoint is unconditional:
+/// like the rest of the UI it is loopback-bound with no authentication.
+/// Counters reset when hoptic restarts, which scrapers handle natively.
+async fn metrics(State(state): State<AppState>) -> Response {
+    let snapshot = state
+        .live
+        .lock()
+        .expect("live state poisoned")
+        .metrics_snapshot();
+    let mut out = String::with_capacity(2048);
+    out.push_str("# HELP hoptic_targets Monitored targets.\n# TYPE hoptic_targets gauge\n");
+    out.push_str(&format!("hoptic_targets {}\n", snapshot.targets.len()));
+    if !snapshot.targets.is_empty() {
+        out.push_str(
+            "# HELP hoptic_target_rounds_total Rounds stored since hoptic started.\n\
+             # TYPE hoptic_target_rounds_total counter\n",
+        );
+    }
+    for target in &snapshot.targets {
+        let label = escape_label(&target.id);
+        out.push_str(&format!(
+            "hoptic_target_rounds_total{{target=\"{label}\"}} {}\n",
+            target.rounds_total
+        ));
+        if let Some(at) = target.last_round_ms {
+            out.push_str(&format!(
+                "hoptic_target_last_round_timestamp_seconds{{target=\"{label}\"}} {:.3}\n",
+                at as f64 / 1000.0
+            ));
+        }
+        out.push_str(&format!(
+            "hoptic_target_destination_reachable{{target=\"{label}\"}} {}\n",
+            u8::from(target.destination_reachable)
+        ));
+        out.push_str(&format!(
+            "hoptic_target_hops{{target=\"{label}\"}} {}\n",
+            target.hops
+        ));
+        if let Some(p50) = target.dest_rtt_p50_ms {
+            out.push_str(&format!(
+                "hoptic_target_rtt_seconds{{target=\"{label}\",quantile=\"0.5\"}} {:.6}\n",
+                p50 / 1000.0
+            ));
+        }
+        if let Some(p95) = target.dest_rtt_p95_ms {
+            out.push_str(&format!(
+                "hoptic_target_rtt_seconds{{target=\"{label}\",quantile=\"0.95\"}} {:.6}\n",
+                p95 / 1000.0
+            ));
+        }
+        if !target.loss_ratio.is_nan() {
+            out.push_str(&format!(
+                "hoptic_target_loss_ratio{{target=\"{label}\"}} {:.4}\n",
+                target.loss_ratio
+            ));
+        }
+    }
+    if !snapshot.events.is_empty() {
+        out.push_str(
+            "# HELP hoptic_events_total Analysis events emitted since hoptic started.\n\
+             # TYPE hoptic_events_total counter\n",
+        );
+        for (kind, severity, count) in &snapshot.events {
+            out.push_str(&format!(
+                "hoptic_events_total{{kind=\"{}\",severity=\"{}\"}} {count}\n",
+                escape_label(kind),
+                escape_label(severity)
+            ));
+        }
+    }
+    if let Some(rss) = resident_memory_bytes() {
+        out.push_str(&format!(
+            "# HELP hoptic_process_resident_memory_bytes Resident memory of the hoptic process.\n\
+             # TYPE hoptic_process_resident_memory_bytes gauge\n\
+             hoptic_process_resident_memory_bytes {rss}\n"
+        ));
+    }
+    (
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        [(header::CACHE_CONTROL, "no-store")],
+        out,
+    )
+        .into_response()
+}
+
+fn escape_label(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
+fn resident_memory_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|line| line.starts_with("VmRSS:"))?;
+    line.split_whitespace()
+        .nth(1)
+        .and_then(|kb| kb.parse::<u64>().ok())
+        .map(|kb| kb * 1024)
 }
 
 async fn index() -> Response {
@@ -546,6 +709,141 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn metrics_renders_the_live_state() {
+        let (state, router) = state();
+        {
+            let mut live = state.live.lock().unwrap();
+            live.set_targets(vec![info("1.1.1.1")]);
+            live.push_event(crate::live::EventInfo {
+                id: 1,
+                at_ms: 1,
+                severity: "critical".to_string(),
+                kind: "unreachable".to_string(),
+                message: "m".to_string(),
+                detail: None,
+                target_id: Some("1.1.1.1|icmp|0".to_string()),
+            });
+        }
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let headers = response.headers().clone();
+        assert!(
+            headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.starts_with("text/plain"))
+        );
+        let text = String::from_utf8(
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(text.contains("hoptic_targets 1\n"), "{text}");
+        assert!(
+            text.contains(r#"hoptic_target_rounds_total{target="1.1.1.1|icmp|0"} 0"#),
+            "{text}"
+        );
+        assert!(
+            text.contains(r#"hoptic_events_total{kind="unreachable",severity="critical"} 1"#),
+            "{text}"
+        );
+        assert!(
+            text.contains("hoptic_process_resident_memory_bytes"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn prometheus_labels_are_escaped() {
+        assert_eq!(escape_label("a|b.c"), "a|b.c");
+        assert_eq!(escape_label("q\"uote"), "q\\\"uote");
+        assert_eq!(escape_label("back\\slash"), "back\\\\slash");
+        assert_eq!(escape_label("new\nline"), "new\\nline");
+    }
+
+    #[tokio::test]
+    async fn api_routes_rejects_a_malformed_identity() {
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/routes?target=nonsense")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn api_hopseries_returns_the_window() {
+        use crate::enrich::HopEnrichment;
+        use crate::probe::{HopSample, ProbeProtocol, RoundData, RoundReason};
+        use crate::store::CompletedRound;
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let (state, router) = state();
+        // one round, rolled up into yesterday's hour
+        let hour = (crate::live::now_ms() / 3_600_000 - 1) * 3_600_000;
+        {
+            let mut store = state.read.lock().unwrap();
+            store
+                .insert_round(&CompletedRound {
+                    host: "1.1.1.1".to_string(),
+                    protocol: ProbeProtocol::Icmp,
+                    port: 0,
+                    probed_addr: IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+                    completed_at: UNIX_EPOCH + Duration::from_millis(hour as u64 + 1_000),
+                    duration: Duration::from_secs(1),
+                    round: RoundData {
+                        target_found: true,
+                        reason: RoundReason::TargetFound,
+                        hops: vec![HopSample {
+                            ttl: 1,
+                            addr: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+                            rtt: Some(Duration::from_millis(7)),
+                            destination: true,
+                            reply: Some(crate::probe::ReplyKind::EchoReply),
+                        }],
+                    },
+                    enrichment: vec![HopEnrichment::default()],
+                })
+                .unwrap();
+            store
+                .maintain(crate::live::now_ms(), Duration::from_secs(7 * 24 * 60 * 60))
+                .unwrap();
+        }
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hopseries?target=1.1.1.1%7Cicmp%7C0&hours=24")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["hours"], 24);
+        assert_eq!(json["points"].as_array().unwrap().len(), 1);
+        assert_eq!(json["points"][0]["addr"], "192.0.2.1");
     }
 
     #[tokio::test]

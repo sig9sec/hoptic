@@ -5,6 +5,7 @@ mod duration;
 mod enrich;
 mod geo;
 mod live;
+mod notify;
 mod probe;
 mod resolve;
 mod serve;
