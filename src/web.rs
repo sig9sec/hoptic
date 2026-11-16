@@ -101,6 +101,7 @@ async fn api_probe(
     State(state): State<AppState>,
     Json(request): Json<crate::adhoc::ProbeRequest>,
 ) -> Response {
+    use crate::adhoc::SpawnError;
     match crate::adhoc::spawn(
         request,
         Arc::clone(&state.geo),
@@ -113,7 +114,14 @@ async fn api_probe(
             serde_json::json!({ "probe_id": probe_id, "rounds": crate::adhoc::ROUNDS }).to_string(),
         )
             .into_response(),
-        Err(err) => (StatusCode::TOO_MANY_REQUESTS, err).into_response(),
+        Err(err) => {
+            let status = match err {
+                SpawnError::Invalid(_) => StatusCode::BAD_REQUEST,
+                SpawnError::Busy => StatusCode::TOO_MANY_REQUESTS,
+                SpawnError::Thread => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            (status, err.to_string()).into_response()
+        }
     }
 }
 
@@ -482,8 +490,29 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS, "{body}");
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
         }
+    }
+
+    #[tokio::test]
+    async fn api_probe_refuses_with_429_when_the_limit_is_reached() {
+        use std::sync::atomic::Ordering;
+        let (state, router) = state();
+        state.ad_hoc.store(2, Ordering::Relaxed);
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/probe")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "host": "1.1.1.1" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 
     #[tokio::test]

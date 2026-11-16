@@ -52,6 +52,25 @@ impl ProbeRequest {
     }
 }
 
+/// Why an ad-hoc probe could not start. The HTTP status differs: a bad
+/// request is the caller's fault, too many probes is a temporary refusal.
+#[derive(Debug)]
+pub enum SpawnError {
+    Invalid(String),
+    Busy,
+    Thread,
+}
+
+impl std::fmt::Display for SpawnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(message) => f.write_str(message),
+            Self::Busy => write!(f, "too many concurrent probes (max {MAX_CONCURRENT})"),
+            Self::Thread => f.write_str("could not spawn the probe thread"),
+        }
+    }
+}
+
 /// Spawn the probe thread; the caller hands the probe id straight back to
 /// the browser, which then watches for it on the WebSocket.
 pub fn spawn(
@@ -59,11 +78,11 @@ pub fn spawn(
     geo: Arc<(PathBuf, PathBuf)>,
     bus: broadcast::Sender<String>,
     running: Arc<AtomicUsize>,
-) -> Result<String, String> {
-    let (host, protocol, port) = request.validate()?;
+) -> Result<String, SpawnError> {
+    let (host, protocol, port) = request.validate().map_err(SpawnError::Invalid)?;
     if running.fetch_add(1, Ordering::Relaxed) >= MAX_CONCURRENT {
         running.fetch_sub(1, Ordering::Relaxed);
-        return Err(format!("too many concurrent probes (max {MAX_CONCURRENT})"));
+        return Err(SpawnError::Busy);
     }
     let probe_id = format!(
         "probe-{}",
@@ -89,7 +108,7 @@ pub fn spawn(
         });
     if spawned.is_err() {
         running.fetch_sub(1, Ordering::Relaxed);
-        return Err("could not spawn the probe thread".to_string());
+        return Err(SpawnError::Thread);
     }
     Ok(probe_id)
 }
