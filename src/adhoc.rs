@@ -37,7 +37,7 @@ pub struct ProbeRequest {
 }
 
 impl ProbeRequest {
-    fn validate(&self) -> Result<(String, ProbeProtocol, Option<u16>), String> {
+    pub(crate) fn validate(&self) -> Result<(String, ProbeProtocol, Option<u16>), String> {
         let host = self.host.trim().to_ascii_lowercase();
         if host.is_empty() || host.len() > 253 || host.chars().any(|c| c.is_control()) {
             return Err(format!("invalid host {:?}", self.host));

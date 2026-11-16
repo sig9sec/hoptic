@@ -394,10 +394,12 @@ Each milestone ends with something runnable and manually verifiable.
   target.
 
 ### Post-1.0 ideas (not committed)
-- Push notifications via a generic webhook/ntfy.
+- Push notifications via a generic webhook/ntfy. (done in 2026-11: local
+  popups, webhook, and ntfy behind `[notify.*]`)
 - Multi-vantage: a second probe host to compare forward and reverse paths.
 - RIPE Atlas integration for external vantage points.
-- Path MTU detection (tracepath-style), PeeringDB IXP enrichment.
+- Path MTU detection (tracepath-style), PeeringDB IXP enrichment. (MTU done
+  in 2026-11: probe view and `hoptic mtu`)
 
 ## Risks and honest caveats
 

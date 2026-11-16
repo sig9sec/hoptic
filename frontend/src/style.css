@@ -256,6 +256,10 @@ body {
   border-color: var(--accent);
 }
 
+.probe-form button.secondary {
+  color: var(--muted);
+}
+
 /* route strip and charts */
 
 .route-strip-wrap {

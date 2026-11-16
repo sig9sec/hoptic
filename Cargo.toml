@@ -14,6 +14,7 @@ clap = { version = "4.6.7", features = ["derive"] }
 dns-lookup = "4.0.2"
 flate2 = "1.1.10"
 futures-util = { version = "0.3.31", default-features = false, features = ["std"] }
+libc = "0.2.174"
 maxminddb = "0.32.0"
 rusqlite = { version = "0.41.1", features = ["bundled"] }
 rust-embed = "8.7.2"

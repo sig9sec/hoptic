@@ -68,6 +68,16 @@ Events can reach you outside the browser. All channels are configured in
 
 Notifications are best-effort and never delay round storage.
 
+## Path MTU
+
+The probe view and `hoptic mtu <host>` measure the largest unfragmented
+packet the path carries, and name the router that enforces the limit. The
+measurement rides the kernel's own path-MTU discovery (UDP with
+don't-fragment), so it works even without the capability; attribution of
+the limiting hop uses the raw ICMP listener and needs it. A result marked
+*unverified* means no ICMP feedback came back - the number is then an
+upper bound, which is all a PMTU black hole reveals.
+
 ## Notes and limits
 
 - A rebuild replaces the binary and drops its file capability; re-run

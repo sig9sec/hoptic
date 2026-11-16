@@ -55,6 +55,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/routes", get(api_routes))
         .route("/api/hopseries", get(api_hopseries))
         .route("/api/probe", post(api_probe))
+        .route("/api/mtu", post(api_mtu))
         .route("/metrics", get(metrics))
         .route("/basemap/world.pmtiles", get(basemap))
         .route("/ws", get(ws_upgrade))
@@ -286,6 +287,56 @@ fn resident_memory_bytes() -> Option<u64> {
         .nth(1)
         .and_then(|kb| kb.parse::<u64>().ok())
         .map(|kb| kb * 1024)
+}
+
+/// Discover the path MTU to a host, on demand. The measurement blocks for
+/// up to a few seconds, so it runs on the blocking pool under the same
+/// concurrency guard as ad-hoc probes.
+async fn api_mtu(
+    State(state): State<AppState>,
+    Json(request): Json<crate::adhoc::ProbeRequest>,
+) -> Response {
+    use crate::adhoc::SpawnError;
+    let host = match request.validate() {
+        Ok((host, _, _)) => host,
+        Err(message) => return (StatusCode::BAD_REQUEST, message).into_response(),
+    };
+    if state
+        .ad_hoc
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        >= 2
+    {
+        state
+            .ad_hoc
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        return (StatusCode::TOO_MANY_REQUESTS, SpawnError::Busy.to_string()).into_response();
+    }
+    let addr = match crate::resolve::resolve(&host, crate::resolve::AddressFamily::Auto) {
+        Ok(addr) => addr,
+        Err(err) => {
+            state
+                .ad_hoc
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            return (StatusCode::BAD_REQUEST, format!("{err}")).into_response();
+        }
+    };
+    let guard = Arc::clone(&state.ad_hoc);
+    let result = tokio::task::spawn_blocking(move || {
+        let result = crate::mtu::probe(addr, std::time::Duration::from_secs(4));
+        guard.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        result
+    })
+    .await;
+    match result {
+        Ok(Ok(mtu)) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            serde_json::to_string(&mtu).unwrap_or_default(),
+        )
+            .into_response(),
+        Ok(Err(err)) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")).into_response(),
+    }
 }
 
 async fn index() -> Response {
@@ -844,6 +895,49 @@ mod tests {
         assert_eq!(json["hours"], 24);
         assert_eq!(json["points"].as_array().unwrap().len(), 1);
         assert_eq!(json["points"][0]["addr"], "192.0.2.1");
+    }
+
+    #[tokio::test]
+    async fn api_mtu_measures_the_loopback_path() {
+        // Loopback carries everything, so the answer is the search ceiling
+        // and no ICMP error ever comes back: a real end-to-end exercise of
+        // the handler with no external network.
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/mtu")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "host": "127.0.0.1" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["mtu"], 1500, "{json}");
+        assert_eq!(json["verified"], false, "loopback gets no ICMP feedback");
+    }
+
+    #[tokio::test]
+    async fn api_mtu_rejects_a_bad_host() {
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/mtu")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::json!({ "host": "" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

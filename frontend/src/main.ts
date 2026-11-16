@@ -28,6 +28,7 @@ const probeHost = document.getElementById("probe-host") as HTMLInputElement;
 const probeProtocol = document.getElementById("probe-protocol") as HTMLSelectElement;
 const probePort = document.getElementById("probe-port") as HTMLInputElement;
 const probeRun = document.getElementById("probe-run") as HTMLButtonElement;
+const probeMtu = document.getElementById("probe-mtu") as HTMLButtonElement;
 const probeStatus = document.getElementById("probe-status") as HTMLElement;
 const probeTable = document.getElementById("probe-table") as HTMLElement;
 const replayToggle = document.getElementById("replay-toggle") as HTMLInputElement;
@@ -361,6 +362,53 @@ probeRun.addEventListener("click", () => {
 probeHost.addEventListener("keydown", (event) => {
   if (event.key === "Enter") void runProbe();
 });
+probeMtu.addEventListener("click", () => {
+  void runMtu();
+});
+
+/** Measure the path MTU to the host in the probe form. */
+async function runMtu(): Promise<void> {
+  const host = probeHost.value.trim();
+  if (!host) {
+    probeStatus.textContent = "enter a host to measure";
+    return;
+  }
+  probeStatus.textContent = `measuring path MTU to ${host} ...`;
+  try {
+    const response = await fetch("/api/mtu", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ host }),
+    });
+    const text = await response.text();
+    if (!response.ok) {
+      probeStatus.textContent = text;
+      return;
+    }
+    const result = JSON.parse(text) as {
+      addr: string;
+      mtu: number;
+      limited_by?: string | null;
+      attempts: number;
+      verified: boolean;
+    };
+    const limited = result.limited_by ? `, limited at ${result.limited_by}` : "";
+    const verified = result.verified ? "" : ", unverified (no ICMP feedback observed)";
+    probeStatus.textContent =
+      `path MTU to ${host} (${result.addr}): ${result.mtu} bytes - ` +
+      `${mtuContext(result.mtu)}${limited}${verified} (${result.attempts} probes)`;
+  } catch (err) {
+    probeStatus.textContent = `measurement failed: ${err}`;
+  }
+}
+
+function mtuContext(mtu: number): string {
+  if (mtu >= 1500) return "standard Ethernet";
+  if (mtu >= 1480) return "slightly reduced (tunnel or VLAN overhead)";
+  if (mtu >= 1420) return "tunnel overhead (typical for VPNs)";
+  if (mtu >= 1280) return "reduced below the IPv6 minimum";
+  return "unusually small";
+}
 
 replayToggle.addEventListener("change", () => {
   if (replayToggle.checked) {

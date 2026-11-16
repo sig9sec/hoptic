@@ -5,6 +5,7 @@ mod duration;
 mod enrich;
 mod geo;
 mod live;
+mod mtu;
 mod notify;
 mod probe;
 mod resolve;
@@ -72,6 +73,14 @@ enum Command {
         #[arg(short, long, default_value = "config.toml")]
         config: PathBuf,
     },
+    /// Discover the path MTU to a host (largest unfragmented packet)
+    Mtu {
+        /// Host to measure, as an IP address or a hostname
+        target: String,
+        /// Give up after this long
+        #[arg(long, value_parser = duration::parse, default_value = "4s")]
+        timeout: std::time::Duration,
+    },
 }
 
 fn main() -> anyhow::Result<()> {
@@ -106,6 +115,30 @@ fn main() -> anyhow::Result<()> {
             init_tracing();
             let loaded = crate::config::load(&config)?;
             crate::geo::ensure_current(&loaded)
+        }
+        Command::Mtu { target, timeout } => {
+            let addr = resolve::resolve(&target, resolve::AddressFamily::Auto)
+                .with_context(|| format!("resolve {target}"))?;
+            eprintln!("probing path MTU to {addr} ...");
+            let result = mtu::probe(addr, timeout)?;
+            let attribution = match result.limited_by {
+                Some(router) => format!(", limited at {router}"),
+                None => String::new(),
+            };
+            println!(
+                "{} bytes to {} ({}, {} probes{}{})",
+                result.mtu,
+                addr,
+                result.context(),
+                result.attempts,
+                attribution,
+                if result.verified {
+                    ""
+                } else {
+                    ", unverified (no ICMP feedback observed)"
+                }
+            );
+            Ok(())
         }
     }
 }

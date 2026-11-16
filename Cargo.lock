@@ -578,6 +578,7 @@ dependencies = [
  "dns-lookup",
  "flate2",
  "futures-util",
+ "libc",
  "maxminddb",
  "rusqlite",
  "rust-embed",
