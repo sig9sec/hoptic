@@ -53,7 +53,8 @@ impl MtuResult {
     pub fn context(&self) -> &'static str {
         match self.mtu {
             mtu if mtu >= 1500 => "standard Ethernet",
-            mtu if mtu >= 1480 => "slightly reduced (tunnel or VLAN overhead)",
+            1492 => "PPPoE (DSL)",
+            mtu if mtu >= 1480 => "slightly reduced (VLAN or tunnel overhead)",
             mtu if mtu >= 1420 => "tunnel overhead (typical for VPNs)",
             mtu if mtu >= 1280 => "reduced below the IPv6 minimum",
             _ => "unusually small",
@@ -120,8 +121,20 @@ pub fn probe(addr: IpAddr, deadline: Duration) -> anyhow::Result<MtuResult> {
             attempts += 1;
             match send_once(&socket, &payload[..mid])? {
                 SendOutcome::Passed => {
-                    lo = mid;
+                    // A send can pass locally while the packet is dropped
+                    // in flight: the fragmentation error only shrinks the
+                    // kernel's estimate once it returns. Let it settle,
+                    // then demote the pass if the estimate disagrees.
                     thread_sleep(SETTLE);
+                    let cached = cached_mtu(&socket)? as usize;
+                    if cached >= mid + overhead {
+                        lo = mid;
+                    } else {
+                        saw_error.store(true, Ordering::Relaxed);
+                        if cached > overhead {
+                            hi = hi.min(cached - overhead);
+                        }
+                    }
                 }
                 SendOutcome::TooBig(total) => {
                     saw_error.store(true, Ordering::Relaxed);
@@ -412,6 +425,7 @@ mod tests {
             verified: true,
         };
         assert_eq!(result(1500).context(), "standard Ethernet");
+        assert_eq!(result(1492).context(), "PPPoE (DSL)");
         assert_eq!(result(1420).context(), "tunnel overhead (typical for VPNs)");
         assert_eq!(result(1200).context(), "unusually small");
     }

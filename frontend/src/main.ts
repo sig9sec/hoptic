@@ -404,7 +404,8 @@ async function runMtu(): Promise<void> {
 
 function mtuContext(mtu: number): string {
   if (mtu >= 1500) return "standard Ethernet";
-  if (mtu >= 1480) return "slightly reduced (tunnel or VLAN overhead)";
+  if (mtu === 1492) return "PPPoE (DSL)";
+  if (mtu >= 1480) return "slightly reduced (VLAN or tunnel overhead)";
   if (mtu >= 1420) return "tunnel overhead (typical for VPNs)";
   if (mtu >= 1280) return "reduced below the IPv6 minimum";
   return "unusually small";
