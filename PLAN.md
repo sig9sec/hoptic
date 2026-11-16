@@ -123,7 +123,9 @@ recent past.
   direct TCP/UDP answer), whether this hop is the destination, RTT, and
   snapshotted hostname, ASN, and geo. Loss, averages, and jitter are computed
   when read. Storing those cumulatively and summing rows would double-count.
-- `events` - route changes, latency anomalies, loss episodes, unreachability
+- `events` - route changes, latency anomalies, loss episodes, unreachability.
+  Pruned with the same retention window as raw rounds; the live feed keeps
+  the last 100 and rehydrates from the table after a restart.
 - `agg_hourly` - the only cumulative table. Keyed by (target, hop IP, UTC
   hour), not by TTL. TTL is a position: insert a hop and every later TTL
   slides, so a TTL series mixes unrelated routers. An IP that moves is a new
@@ -150,6 +152,13 @@ recent past.
   alert only after k consecutive abnormal rounds (k configurable, default 3).
   Uses percentiles from the ring buffer, never means. Keying this by TTL would
   follow the wrong router after a route change.
+- Episodes open and close with the same evidence: k consecutive rounds in
+  each direction. One contradictory observation never flips a state, which
+  matters most for rate limiting, where a rate-limited router answering
+  occasionally is the normal pattern, not a recovery.
+- On (re)start the analyzer adopts each target's last stored path as its
+  route reference, so a change that happened while hoptic was down is
+  classified against the old path instead of silently becoming the new one.
 - Loss classification: hop loss counts only if it carries through to the final
   hop. A mid-path hop with loss/latency spike while downstream hops are clean
   is marked "rate-limited ICMP" (informational), not an anomaly. This is the
