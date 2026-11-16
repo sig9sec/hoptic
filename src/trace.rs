@@ -132,19 +132,6 @@ impl TraceView {
         self.rounds += 1;
         self.last_round_target_found = round.target_found;
         self.last_round_reason = round.reason;
-        // A ttl inside this round's probed range that the round does not
-        // mention was not a sample. Count it as a timeout, or the old row
-        // keeps looking healthy forever.
-        if let (Some(low), Some(high)) = (
-            round.hops.first().map(|hop| hop.ttl),
-            round.hops.last().map(|hop| hop.ttl),
-        ) {
-            for ttl in low..=high {
-                if !round.hops.iter().any(|hop| hop.ttl == ttl) {
-                    self.hops.entry(ttl).or_default().sent += 1;
-                }
-            }
-        }
         for hop in &round.hops {
             let agg = self.hops.entry(hop.ttl).or_default();
             agg.sent += 1;
@@ -419,42 +406,6 @@ mod tests {
         assert!(view.hops.contains_key(&1));
         assert!(view.hops.contains_key(&2));
         assert!(!view.hops.contains_key(&3));
-    }
-
-    #[test]
-    fn missing_ttl_inside_the_probed_range_counts_as_a_timeout() {
-        let mut view = TraceView::new(addr([9, 9, 9, 9]), ProbeProtocol::Icmp, 0);
-        view.is_tty = false;
-        view.on_round(&RoundData {
-            target_found: false,
-            reason: probe::RoundReason::TimeLimitExceeded,
-            hops: vec![
-                hop(
-                    1,
-                    Some(addr([192, 168, 0, 1])),
-                    Some(Duration::from_millis(1)),
-                ),
-                hop(3, Some(addr([9, 9, 9, 9])), Some(Duration::from_millis(10))),
-            ],
-        });
-        let gap = &view.hops[&2];
-        assert_eq!((gap.sent, gap.recv), (1, 0));
-
-        view.on_round(&RoundData {
-            target_found: false,
-            reason: probe::RoundReason::TimeLimitExceeded,
-            hops: vec![
-                hop(
-                    1,
-                    Some(addr([192, 168, 0, 1])),
-                    Some(Duration::from_millis(1)),
-                ),
-                hop(2, Some(addr([10, 0, 0, 1])), Some(Duration::from_millis(4))),
-                hop(3, Some(addr([9, 9, 9, 9])), Some(Duration::from_millis(10))),
-            ],
-        });
-        let gap = &view.hops[&2];
-        assert_eq!((gap.sent, gap.recv), (2, 1));
     }
 
     #[test]
