@@ -321,6 +321,25 @@ fn apply_writer_msg(
             }
             // Targets gone from the config leave the analyzer too.
             analyzer.retain(&ids);
+            // A restarted hoptic classifies route changes against the last
+            // stored path instead of adopting whatever it sees first.
+            for info in &infos {
+                if analyzer.has_state(&info.id) {
+                    continue;
+                }
+                if let Ok(rounds) =
+                    store.rounds_before(&info.host, &info.protocol, info.port, None, 1)
+                    && let Some(last) = rounds.last()
+                {
+                    let path = last
+                        .hops
+                        .iter()
+                        .map(|hop| hop.addr.as_deref().and_then(|addr| addr.parse().ok()))
+                        .collect();
+                    let asn = last.hops.iter().map(|hop| hop.asn).collect();
+                    analyzer.seed_route(&info.id, path, asn);
+                }
+            }
             publish(events, lock_live(live).snapshot_json());
             tracing::info!(targets = infos.len(), "target list updated");
         }
@@ -439,25 +458,6 @@ fn dispatch_events(
             Err(err) => tracing::error!(target = %host, "event insert failed: {err}"),
         }
     }
-}
-
-fn unix_ms(time: SystemTime) -> i64 {
-    i64::try_from(
-        time.duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis(),
-    )
-    .unwrap_or(i64::MAX)
-}
-
-fn now_ms() -> i64 {
-    i64::try_from(
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis(),
-    )
-    .unwrap_or(i64::MAX)
 }
 
 struct Supervisor {
@@ -688,6 +688,19 @@ fn probe_loop(
             }
         }
     }
+}
+
+fn unix_ms(time: SystemTime) -> i64 {
+    i64::try_from(
+        time.duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(i64::MAX)
+}
+
+fn now_ms() -> i64 {
+    unix_ms(SystemTime::now())
 }
 
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
@@ -1020,6 +1033,51 @@ mod tests {
         let _round = rx.try_recv().expect("round is broadcast");
         let event = rx.try_recv().expect("recovery event is broadcast");
         assert!(event.contains("\"kind\":\"probe_recovered\""), "{event}");
+    }
+
+    /// A restarted writer seeds the analyzer from the last stored round,
+    /// so route changes across the restart are still classified.
+    #[test]
+    fn writer_seeds_the_analyzer_from_stored_history() {
+        let mut store = Store::open_in_memory().unwrap();
+        let mut enricher = Enricher::empty();
+        let mut analyzer = Analyzer::new(3);
+        let live = Arc::new(Mutex::new(LiveState::new()));
+        let (events, mut rx) = broadcast::channel::<String>(16);
+        let infos = vec![TargetInfo::from_config(&target("1.1.1.1"))];
+        apply_writer_msg(
+            &mut store,
+            &mut enricher,
+            &mut analyzer,
+            &live,
+            &events,
+            WriterMsg::Targets(infos.clone()),
+        );
+        rx.try_recv().expect("snapshot");
+        apply_writer_msg(
+            &mut store,
+            &mut enricher,
+            &mut analyzer,
+            &live,
+            &events,
+            WriterMsg::Round(report("1.1.1.1", [1, 1, 1, 1], 12)),
+        );
+        rx.try_recv().expect("round");
+
+        let mut restarted = Analyzer::new(3);
+        let live2 = Arc::new(Mutex::new(LiveState::new()));
+        apply_writer_msg(
+            &mut store,
+            &mut enricher,
+            &mut restarted,
+            &live2,
+            &events,
+            WriterMsg::Targets(infos),
+        );
+        assert!(
+            restarted.has_state(&crate::live::identity("1.1.1.1", "icmp", 0)),
+            "the analyzer adopts the stored path as its reference"
+        );
     }
 
     #[test]

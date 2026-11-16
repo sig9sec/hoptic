@@ -4,6 +4,9 @@
 //! All detectors share one rule from the plan: a single odd round proves
 //! nothing. A pattern must hold for `k` consecutive rounds before it
 //! becomes an event (k defaults to 3 and is configurable in `[analyze]`).
+//! Opening *and* closing an episode both take k rounds, so one
+//! contradictory observation never flips a state and a flapping hop
+//! cannot re-fire the same event forever.
 //!
 //! The analyzer runs inside the writer thread and sees each target's
 //! rounds in order, so its state needs no locking. Latency baselines are
@@ -92,6 +95,26 @@ impl Analyzer {
     /// must hold before it becomes an event.
     pub fn consecutive_rounds(&self) -> usize {
         self.consecutive
+    }
+
+    /// Whether this target already has state, used to decide seeding.
+    pub fn has_state(&self, target_id: &str) -> bool {
+        self.targets.contains_key(target_id)
+    }
+
+    /// Adopt the last stored path as the route reference, so a route
+    /// change that happened while hoptic was down is classified against
+    /// it instead of silently becoming the new reference.
+    pub fn seed_route(
+        &mut self,
+        target_id: &str,
+        path: Vec<Option<IpAddr>>,
+        asn: Vec<Option<u32>>,
+    ) {
+        let state = self.targets.entry(target_id.to_string()).or_default();
+        if state.stable.is_none() {
+            state.stable = Some(StablePath { path, asn });
+        }
     }
 
     /// Feed one stored round. Returns the events it produced.
@@ -220,12 +243,19 @@ struct Episode {
     bad_streak: u32,
     open: bool,
     baseline_ms: f64,
+    /// Consecutive in-threshold rounds while open. One quiet round is as
+    /// little evidence as one loud one, so closing an episode takes the
+    /// same k rounds as opening it.
+    clean_streak: u32,
 }
 
 #[derive(Debug, Default)]
 struct SegmentSilence {
     consecutive: u32,
     open: bool,
+    /// Consecutive answering rounds while open; closing takes k of them,
+    /// because a rate-limited router answers occasionally by nature.
+    clean: u32,
 }
 
 // --- route changes ---
@@ -433,6 +463,7 @@ fn latency_events(
             let episode = state.latency_bad.entry(addr).or_default();
             if (ms - ewma).abs() > threshold {
                 episode.bad_streak += 1;
+                episode.clean_streak = 0;
                 if episode.bad_streak >= consecutive as u32 && !episode.open {
                     episode.open = true;
                     episode.baseline_ms = ewma;
@@ -454,8 +485,14 @@ fn latency_events(
                 continue;
             }
             if episode.open {
-                // Back within the frozen baseline: the episode closes and
-                // the sample thaws the baseline again.
+                // Back within the frozen baseline. Closing an episode takes
+                // the same k rounds as opening it: one quiet sample is as
+                // little evidence as one loud one, and flapping hops would
+                // otherwise re-fire the event forever.
+                episode.clean_streak += 1;
+                if episode.clean_streak < consecutive as u32 {
+                    continue;
+                }
                 *episode = Episode::default();
             } else {
                 episode.bad_streak = 0;
@@ -531,6 +568,7 @@ fn rate_limit_events(
         silent_now.push(key.clone());
         let silence = state.silent_segments.entry(key).or_default();
         silence.consecutive += 1;
+        silence.clean = 0;
         if silence.consecutive >= consecutive as u32 && !silence.open {
             silence.open = true;
             events.push(NewEvent {
@@ -544,16 +582,24 @@ fn rate_limit_events(
             });
         }
     }
-    // Segments that answered again close their episode and start over.
+    // Segments that answered again count clean rounds; an open episode
+    // closes only after k of them, because a rate-limited router answers
+    // occasionally by nature and one reply proves nothing.
     for (key, silence) in state.silent_segments.iter_mut() {
         if !silent_now.contains(key) {
             silence.consecutive = 0;
-            silence.open = false;
+            if silence.open {
+                silence.clean += 1;
+                if silence.clean >= consecutive as u32 {
+                    silence.open = false;
+                    silence.clean = 0;
+                }
+            }
         }
     }
     state
         .silent_segments
-        .retain(|_, silence| silence.consecutive > 0);
+        .retain(|_, silence| silence.consecutive > 0 || silence.open);
     events
 }
 
@@ -804,8 +850,16 @@ mod tests {
         assert!(events.iter().all(|e| e.kind == "latency_anomaly"));
         // still slow: no repeat while the episode is open
         assert!(feed(&mut an, &hops(80.0), &[None, None, None], true).is_empty());
-        // recovery, then a new episode can alert again
+        // one quiet round does not close the episode
         assert!(feed(&mut an, &hops(11.0), &[None, None, None], true).is_empty());
+        for _ in 0..K {
+            assert!(feed(&mut an, &hops(80.0), &[None, None, None], true).is_empty());
+        }
+        // k quiet rounds close it and thaw the baseline
+        for _ in 0..K {
+            assert!(feed(&mut an, &hops(11.0), &[None, None, None], true).is_empty());
+        }
+        // a new episode can alert again
         for _ in 0..(K - 1) {
             assert!(feed(&mut an, &hops(90.0), &[None, None, None], true).is_empty());
         }
@@ -834,13 +888,47 @@ mod tests {
         assert_eq!(events[0].severity, Severity::Info);
         // stays silent: one event per episode
         assert!(feed(&mut an, &silent, &asns, true).is_empty());
-        // recovers
+        // one reply does not close the episode
         assert!(feed(&mut an, &path(&[A, B, C]), &asns, true).is_empty());
+        for _ in 0..K {
+            assert!(feed(&mut an, &silent, &asns, true).is_empty());
+        }
+        // k answering rounds close the rate episode. The hop answering
+        // again for k rounds is also, correctly, a hop_learned route
+        // event; what must not appear is another rate-limit notice.
+        let mut learned = 0;
+        for _ in 0..K {
+            let events = feed(&mut an, &path(&[A, B, C]), &asns, true);
+            learned += events.iter().filter(|e| e.kind == "hop_learned").count();
+            assert!(
+                !events.iter().any(|e| e.kind == "icmp_rate_limited"),
+                "{events:?}"
+            );
+        }
+        assert_eq!(learned, 1, "the returning hop is learned once");
         // and can alert again after another k silent rounds
         for _ in 0..(K - 1) {
             assert!(feed(&mut an, &silent, &asns, true).is_empty());
         }
         assert_eq!(feed(&mut an, &silent, &asns, true).len(), 1);
+    }
+
+    #[test]
+    fn a_seeded_reference_classifies_changes_across_a_restart() {
+        let mut an = analyzer();
+        an.seed_route(
+            "t|icmp|0",
+            vec![Some(ip(A)), Some(ip(B))],
+            vec![Some(100), Some(200)],
+        );
+        // the path changed while hoptic was down: k rounds of the new path
+        // classify against the seeded reference
+        for _ in 0..(K - 1) {
+            assert!(feed(&mut an, &path(&[A, C]), &[Some(100), Some(200)], true).is_empty());
+        }
+        let events = feed(&mut an, &path(&[A, C]), &[Some(100), Some(200)], true);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].kind, "route_change_ip");
     }
 
     #[test]
