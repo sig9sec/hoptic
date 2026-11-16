@@ -39,9 +39,12 @@ setcap-debug: build
 	sudo setcap cap_net_raw+p $(DEBUG_BIN)
 
 # Full install for a systemd user service: release binary with the UI
-# embedded, the capability granted, and the binary linked into ~/.local/bin.
-install: setcap
+# embedded, linked into ~/.local/bin, then the capability granted on the
+# INSTALLED copy. install(1) does not carry file capabilities, so setcap
+# has to run after the copy, not before.
+install: release
 	install -D $(BIN) $(PREFIX)/bin/hoptic
+	sudo setcap cap_net_raw+p $(PREFIX)/bin/hoptic
 	@echo "installed $(PREFIX)/bin/hoptic - copy hoptic.service into ~/.config/systemd/user and enable it (see README)"
 
 check: fmt clippy test
