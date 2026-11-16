@@ -22,20 +22,23 @@ export async function renderStrip(
     container.replaceChildren();
     return;
   }
-  // The strip spans from the first run to now; a run's width follows its
-  // time coverage, so a long-stable path reads as one wide block.
-  const first = runs[0].start_ms;
+  // Cap the run count: with one-run-per-round flapping the blocks would
+  // overflow the strip width, clipping the newest runs out of view.
+  const shown = runs.slice(-200);
+  // The strip spans from the first shown run to now; a run's width follows
+  // its time coverage, so a long-stable path reads as one wide block.
+  const first = shown[0].start_ms;
   const now = Date.now();
   const span = Math.max(now - first, 1);
   const strip = document.createElement("div");
   strip.className = "route-strip";
-  for (const run of runs) {
-    const left = ((run.start_ms - first) / span) * 100;
+  for (const run of shown) {
+    const left = Math.min(((run.start_ms - first) / span) * 100, 100);
     const width = Math.max(((run.end_ms - run.start_ms) / span) * 100, 0.6);
     const block = document.createElement("button");
     block.type = "button";
     block.className = "route-run";
-    block.style.left = `${left}%`;
+    block.style.left = `${Math.min(left, 100 - width)}%`;
     block.style.width = `${width}%`;
     // A stable hue from the hash keeps recurring paths recognizable.
     block.style.setProperty("--run-hue", String(hashHue(run.hash)));
