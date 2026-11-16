@@ -80,7 +80,8 @@ impl Store {
 
     /// A read-only connection for the web layer. WAL mode allows readers
     /// alongside the writer thread; queries see committed rounds only.
-    /// Migrations are the writer's job, so this fails on a missing schema.
+    /// Migrations are the writer's job, so this fails on a missing schema
+    /// but not on an empty one: a fresh install has tables and no rounds.
     pub fn open_readonly(path: &Path) -> anyhow::Result<Self> {
         let conn = Connection::open_with_flags(
             path,
@@ -90,7 +91,8 @@ impl Store {
         let store = Self { conn };
         store
             .conn
-            .query_row("SELECT 1 FROM rounds LIMIT 1", [], |_| Ok(()))?;
+            .prepare("SELECT id FROM rounds")
+            .context("database has no hoptic schema")?;
         Ok(store)
     }
 
@@ -359,16 +361,18 @@ impl Store {
             .context("read hourly aggregates")
     }
 
-    /// Roll completed hours into `agg_hourly`, then delete raw rounds older
-    /// than `retention`. Aggregates are not deleted.
+    /// Roll completed hours into `agg_hourly`, then delete raw rounds and
+    /// events older than `retention`. Aggregates are not deleted.
     pub fn maintain(&mut self, now_ms: i64, retention: Duration) -> anyhow::Result<()> {
         let tx = self.conn.transaction()?;
         rollup_completed(&tx, now_ms)?;
         let retention_ms = i64::try_from(retention.as_millis()).unwrap_or(i64::MAX);
+        let cutoff = now_ms.saturating_sub(retention_ms);
         tx.execute(
             "DELETE FROM rounds WHERE completed_at < ?1",
-            params![now_ms.saturating_sub(retention_ms)],
+            params![cutoff],
         )?;
+        tx.execute("DELETE FROM events WHERE at < ?1", params![cutoff])?;
         tx.commit()?;
         Ok(())
     }
@@ -1080,6 +1084,53 @@ mod tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
+    }
+
+    #[test]
+    fn open_readonly_works_on_a_fresh_empty_database() {
+        // A brand-new installation has the schema but no rounds yet; the
+        // web layer must still be able to open it read-only.
+        let path = std::env::temp_dir().join(format!("hoptic-readonly-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let store = Store::open(&path).unwrap();
+            assert_eq!(store.round_count().unwrap(), 0);
+        }
+        let store = Store::open_readonly(&path).unwrap();
+        assert!(
+            store
+                .recent_rounds("1.1.1.1", "icmp", 0, 5)
+                .unwrap()
+                .is_empty()
+        );
+        drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
+    fn maintain_prunes_events_older_than_retention() {
+        let mut store = Store::open_in_memory().unwrap();
+        let event = crate::analyze::NewEvent {
+            severity: crate::analyze::Severity::Info,
+            kind: "test",
+            message: "event".to_string(),
+            detail: None,
+        };
+        let now = 2_000_000_000_000;
+        store
+            .insert_event("1.1.1.1", "icmp", 0, &event, 1_000)
+            .unwrap();
+        store
+            .insert_event("1.1.1.1", "icmp", 0, &event, now)
+            .unwrap();
+        store
+            .maintain(now, Duration::from_secs(7 * 24 * 60 * 60))
+            .unwrap();
+        let left = store.recent_events(10).unwrap();
+        assert_eq!(left.len(), 1, "the old event is pruned with the rounds");
+        assert_eq!(left[0].at_ms, now);
     }
 
     #[test]
