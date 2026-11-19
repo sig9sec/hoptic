@@ -397,6 +397,11 @@ Each milestone ends with something runnable and manually verifiable.
 - Push notifications via a generic webhook/ntfy. (done in 2026-11: local
   popups, webhook, and ntfy behind `[notify.*]`)
 - Multi-vantage: a second probe host to compare forward and reverse paths.
+  (done in 2026-11: push model - satellites forward rounds to a central
+  instance; schema v3 keys targets by vantage; the map overlays every
+  vantage's path; analysis stays on the satellite. Verified live with two
+  instances on one machine: ingest auth, restart hydration, backlog
+  drain across a central outage, vantage labels, and the overlay.)
 - RIPE Atlas integration for external vantage points.
 - Path MTU detection (tracepath-style), PeeringDB IXP enrichment. (MTU done
   in 2026-11: probe view and `hoptic mtu`)
