@@ -23,6 +23,7 @@ export interface RowStats {
   asnOrg: string | null;
   country: string | null;
   city: string | null;
+  ix: string | null;
   destination: boolean;
 }
 
@@ -39,6 +40,7 @@ export function hopStats(rounds: Round[]): RowStats[] {
       asnOrg: string | null;
       country: string | null;
       city: string | null;
+      ix: string | null;
       destination: boolean;
     }
   >();
@@ -47,7 +49,7 @@ export function hopStats(rounds: Round[]): RowStats[] {
     for (const hop of round.hops) {
       let row = byTtl.get(hop.ttl);
       if (!row) {
-        row = {
+        byTtl.set(hop.ttl, {
           sent: 0,
           recv: 0,
           rtts: [],
@@ -57,10 +59,12 @@ export function hopStats(rounds: Round[]): RowStats[] {
           asnOrg: null,
           country: null,
           city: null,
+          ix: null,
           destination: false,
-        };
-        byTtl.set(hop.ttl, row);
+        });
+        row = byTtl.get(hop.ttl);
       }
+      if (!row) continue;
       row.sent += 1;
       row.destination = hop.destination;
       if (hop.addr !== null && hop.hostname !== null) row.hostname = hop.hostname;
@@ -68,6 +72,7 @@ export function hopStats(rounds: Round[]): RowStats[] {
         row.country = hop.country;
         row.city = hop.city;
       }
+      if (hop.addr !== null && hop.ix != null) row.ix = hop.ix;
       if (hop.addr !== null && hop.asn !== null) {
         row.asn = hop.asn;
         row.asnOrg = hop.asn_org;
@@ -116,6 +121,7 @@ export function hopStats(rounds: Round[]): RowStats[] {
       asnOrg: row.asnOrg,
       country: row.country,
       city: row.city,
+      ix: row.ix,
       destination: row.destination,
     });
   }
@@ -196,7 +202,9 @@ function geoCell(row: RowStats): { text: string; node?: Node; title?: string } {
   img.alt = row.country;
   img.decoding = "async";
   img.addEventListener("error", () => img.remove());
-  const place = [regionName(row.country), row.city].filter(Boolean).join(" - ");
+  const place = [regionName(row.country), row.city, row.ix]
+    .filter(Boolean)
+    .join(" - ");
   return { text: ` ${row.country}`, node: img, title: place || undefined };
 }
 

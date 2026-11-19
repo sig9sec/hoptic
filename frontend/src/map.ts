@@ -473,6 +473,7 @@ function nodeText(h: LocatedHop): string {
   if (h.rttMs !== null) parts.push(`${h.rttMs.toFixed(1)}ms`);
   if (h.hop.city) parts.push(h.hop.city);
   else if (h.hop.hostname) parts.push(h.hop.hostname);
+  if (h.hop.ix) parts.push(h.hop.ix);
   if (h.suspect) parts.push("location suspect");
   return parts.join(" - ");
 }

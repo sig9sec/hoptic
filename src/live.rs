@@ -131,6 +131,7 @@ impl LiveRound {
                     country: enrich.country.clone(),
                     latitude: enrich.latitude,
                     longitude: enrich.longitude,
+                    ix: enrich.ix.clone(),
                 })
                 .collect(),
         }
@@ -174,6 +175,7 @@ impl LiveRound {
                 longitude: hop.longitude,
                 city: hop.city,
                 country: hop.country,
+                ix: hop.ix,
             })
             .collect();
         (round, enrichment)
@@ -204,6 +206,10 @@ pub struct LiveHop {
     pub country: Option<String>,
     pub latitude: Option<f64>,
     pub longitude: Option<f64>,
+    /// The internet exchange this port belongs to, when it is an IXP
+    /// peering port.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ix: Option<String>,
 }
 
 /// One analysis event, as the UI receives it.
@@ -581,6 +587,7 @@ mod tests {
                 country: None,
                 latitude: None,
                 longitude: None,
+                ix: None,
             }],
         }
     }

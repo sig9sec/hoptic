@@ -127,6 +127,7 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
     let writer_stop = Arc::clone(&stop);
     let city_path = config.city_db();
     let asn_path = config.asn_db();
+    let data_dir = config.data_dir.clone();
     let retention = config.retention;
     let writer_live = Arc::clone(&live);
     let analyze_rounds = config.analyze.consecutive_rounds;
@@ -139,6 +140,7 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
                 store,
                 city_path,
                 asn_path,
+                data_dir,
                 retention,
                 writer_stop,
                 writer_live,
@@ -233,11 +235,13 @@ fn spawn_web(
 fn refresh_geo(config: &Config) {
     if config.geo.is_none() {
         tracing::warn!("no MaxMind credentials; ASN and geolocation will be empty");
-        return;
-    }
-    if let Err(err) = crate::geo::ensure_current(config) {
+    } else if let Err(err) = crate::geo::ensure_current(config) {
         tracing::warn!("geo database update failed: {err:#}");
     }
+    // The PeeringDB dumps need no credentials and are small; failures
+    // just leave IXP labels off until the next start.
+    crate::pdb::ensure_current(&config.data_dir);
+    crate::pdb::download_ixlan(&config.data_dir);
 }
 
 fn log_geo_files(config: &Config) {
@@ -256,6 +260,7 @@ fn writer_loop(
     mut store: Store,
     city_path: std::path::PathBuf,
     asn_path: std::path::PathBuf,
+    data_dir: std::path::PathBuf,
     retention: Duration,
     stop: Arc<AtomicBool>,
     live: Arc<Mutex<LiveState>>,
@@ -265,7 +270,7 @@ fn writer_loop(
     vantage: String,
     push: Option<SyncSender<crate::push::PushItem>>,
 ) -> anyhow::Result<()> {
-    let mut enricher = Enricher::open(&city_path, &asn_path);
+    let mut enricher = Enricher::open_with_ixp(&city_path, &asn_path, &data_dir);
     let mut analyzer = Analyzer::new(analyze_rounds);
     let mut last_maintain = Instant::now();
     if let Err(err) = store.maintain(crate::live::now_ms(), retention) {
@@ -1359,6 +1364,7 @@ mod tests {
                     country: None,
                     latitude: None,
                     longitude: None,
+                    ix: None,
                 }],
             },
         };

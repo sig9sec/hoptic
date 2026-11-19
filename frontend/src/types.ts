@@ -13,6 +13,7 @@ export interface Hop {
   country: string | null;
   latitude: number | null;
   longitude: number | null;
+  ix?: string;
 }
 
 export interface Round {

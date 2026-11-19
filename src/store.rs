@@ -229,7 +229,7 @@ impl Store {
         )?;
         let mut hops = self.conn.prepare(
             "SELECT ttl, addr, reply_kind, destination, rtt_us,
-                    hostname, asn, asn_org, latitude, longitude, city, country
+                    hostname, asn, asn_org, latitude, longitude, city, country, ix
              FROM hops WHERE round_id = ?1 ORDER BY ttl",
         )?;
         let mut result = Vec::with_capacity(ids.len());
@@ -256,6 +256,7 @@ impl Store {
                         longitude: row.get(9)?,
                         city: row.get(10)?,
                         country: row.get(11)?,
+                        ix: row.get(12)?,
                     })
                 })
                 .context("prepare hop read")?
@@ -612,8 +613,8 @@ fn insert_round(tx: &Transaction<'_>, round: &CompletedRound) -> anyhow::Result<
         tx.execute(
             "INSERT INTO hops (
                 round_id, ttl, addr, reply_kind, destination, rtt_us,
-                hostname, asn, asn_org, latitude, longitude, city, country
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                hostname, asn, asn_org, latitude, longitude, city, country, ix
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 round_id,
                 hop.ttl,
@@ -628,6 +629,7 @@ fn insert_round(tx: &Transaction<'_>, round: &CompletedRound) -> anyhow::Result<
                 enrichment.longitude,
                 enrichment.city,
                 enrichment.country,
+                enrichment.ix,
             ],
         )?;
     }
@@ -908,6 +910,7 @@ CREATE TABLE hops (
     longitude REAL,
     city TEXT,
     country TEXT,
+    ix TEXT,
     UNIQUE (round_id, ttl)
 );
 CREATE INDEX idx_hops_addr ON hops (addr);

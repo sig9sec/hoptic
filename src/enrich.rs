@@ -36,20 +36,35 @@ pub struct HopEnrichment {
     pub longitude: Option<f64>,
     pub city: Option<String>,
     pub country: Option<String>,
+    /// The internet exchange this address belongs to, when it is an IXP
+    /// peering port (a member of an exchange LAN prefix).
+    pub ix: Option<String>,
 }
 
 pub struct Enricher {
     city: Option<Reader<Vec<u8>>>,
     asn: Option<Reader<Vec<u8>>>,
+    ixp: Option<crate::pdb::IxpTable>,
     cache: Cache,
     rdns_in_flight: Arc<AtomicUsize>,
 }
 
 impl Enricher {
     pub fn open(city_path: &Path, asn_path: &Path) -> Self {
+        Self::with_ixp(city_path, asn_path, None)
+    }
+
+    /// An enricher that also labels exchange ports using the cached
+    /// PeeringDB dumps in `data_dir`.
+    pub fn open_with_ixp(city_path: &Path, asn_path: &Path, data_dir: &Path) -> Self {
+        Self::with_ixp(city_path, asn_path, crate::pdb::IxpTable::load(data_dir))
+    }
+
+    fn with_ixp(city_path: &Path, asn_path: &Path, ixp: Option<crate::pdb::IxpTable>) -> Self {
         Self {
             city: open_reader(city_path),
             asn: open_reader(asn_path),
+            ixp,
             cache: Cache::new(CACHE_CAP),
             rdns_in_flight: Arc::new(AtomicUsize::new(0)),
         }
@@ -58,12 +73,7 @@ impl Enricher {
     /// An enricher with no databases and no reverse DNS, for tests.
     #[cfg(test)]
     pub(crate) fn empty() -> Self {
-        Self {
-            city: None,
-            asn: None,
-            cache: Cache::new(CACHE_CAP),
-            rdns_in_flight: Arc::new(AtomicUsize::new(0)),
-        }
+        Self::with_ixp(Path::new("/nonexistent"), Path::new("/nonexistent"), None)
     }
 
     pub fn enrich(&mut self, addr: Option<IpAddr>) -> HopEnrichment {
@@ -86,7 +96,13 @@ impl Enricher {
     }
 
     fn lookup_geo(&self, addr: IpAddr) -> HopEnrichment {
-        let mut enrichment = HopEnrichment::default();
+        let mut enrichment = HopEnrichment {
+            ix: self
+                .ixp
+                .as_ref()
+                .and_then(|ixp| ixp.lookup(&addr).map(str::to_string)),
+            ..HopEnrichment::default()
+        };
         if let Some(reader) = &self.city {
             match reader.lookup(addr) {
                 Ok(result) => match result.decode::<geoip2::City>() {

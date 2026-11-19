@@ -402,9 +402,13 @@ Each milestone ends with something runnable and manually verifiable.
   vantage's path; analysis stays on the satellite. Verified live with two
   instances on one machine: ingest auth, restart hydration, backlog
   drain across a central outage, vantage labels, and the overlay.)
+- PeeringDB IXP enrichment (done in 2026-11: hop addresses inside an
+  exchange LAN prefix are labeled with the exchange name - geo tooltip in
+  the table and map node hover - from a locally cached, weekly-refreshed
+  anonymous API dump; no key, no runtime dependency on their service)
 - RIPE Atlas integration for external vantage points.
-- Path MTU detection (tracepath-style), PeeringDB IXP enrichment. (MTU done
-  in 2026-11: probe view and `hoptic mtu`)
+- Path MTU detection (tracepath-style). (done in 2026-11: probe view and
+  `hoptic mtu`)
 
 ## Risks and honest caveats
 
