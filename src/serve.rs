@@ -82,8 +82,7 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
     std::fs::create_dir_all(&config.data_dir)
         .with_context(|| format!("could not create {}", config.data_dir.display()))?;
     refresh_geo(&config);
-    let mut store = Store::open(&config.db_path())?;
-    store.set_local_vantage(&config.vantage)?;
+    let store = Store::open(&config.db_path())?;
     let rounds = store.round_count()?;
     tracing::info!(
         path = %config.db_path().display(),

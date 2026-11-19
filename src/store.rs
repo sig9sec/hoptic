@@ -157,19 +157,6 @@ impl Store {
             .context("find target")
     }
 
-    /// Claim the pre-multi-vantage rows for this instance's vantage name
-    /// (the v3 migration stores them under an empty name).
-    pub fn set_local_vantage(&mut self, name: &str) -> anyhow::Result<()> {
-        let count = self.conn.execute(
-            "UPDATE targets SET vantage = ?1 WHERE vantage = ''",
-            params![name],
-        )?;
-        if count > 0 {
-            tracing::info!(count, vantage = %name, "claimed pre-multi-vantage targets");
-        }
-        Ok(())
-    }
-
     /// Identities this database knows about that were not measured by the
     /// local vantage: the satellite targets a central instance shows.
     pub fn remote_targets(
@@ -541,6 +528,11 @@ impl Store {
         Ok(())
     }
 
+    /// A database is either created from the current schema or already at
+    /// it. Before the first public release there is no migration chain:
+    /// a schema change bumps the version, and an older database is
+    /// rejected with instructions (development databases are simply
+    /// deleted).
     fn migrate(&self) -> anyhow::Result<()> {
         let exists: bool = self
             .conn
@@ -555,27 +547,17 @@ impl Store {
             self.conn.execute_batch(SCHEMA).context("create schema")?;
             return Ok(());
         }
-        let mut version: i64 =
-            self.conn
-                .query_row("SELECT version FROM schema_migrations", [], |row| {
-                    row.get(0)
-                })?;
-        for (from, to, migration) in MIGRATIONS {
-            if version == *from {
-                self.conn
-                    .execute_batch(migration)
-                    .with_context(|| format!("migrate database from version {from} to {to}"))?;
-                tracing::info!("database migrated to schema version {to}");
-                version = *to;
-            }
-        }
         let version: i64 =
             self.conn
                 .query_row("SELECT version FROM schema_migrations", [], |row| {
                     row.get(0)
                 })?;
         if version != SCHEMA_VERSION {
-            anyhow::bail!("unsupported database schema version {version}");
+            anyhow::bail!(
+                "database schema version {version} does not match this hoptic (expects \
+                 {SCHEMA_VERSION}); the database was created by another build. Remove it \
+                 to start fresh"
+            );
         }
         Ok(())
     }
@@ -961,52 +943,10 @@ CREATE TABLE rolled_hours (
 );
 ";
 
-/// Current schema version.
+/// Current schema version. Before the first public release a schema
+/// change edits SCHEMA and bumps this number; older databases are
+/// rejected (see `migrate`), not migrated.
 const SCHEMA_VERSION: i64 = 3;
-
-/// Ordered migrations: (from, to, sql).
-const MIGRATIONS: &[(i64, i64, &str)] = &[
-    (
-        1,
-        2,
-        "
-     CREATE TABLE rolled_hours (
-         target_id INTEGER NOT NULL REFERENCES targets(id),
-         hour INTEGER NOT NULL,
-         PRIMARY KEY (target_id, hour)
-     );
-     INSERT INTO rolled_hours (target_id, hour)
-       SELECT DISTINCT target_id, hour FROM agg_hourly;
-     UPDATE schema_migrations SET version = 2;
-     ",
-    ),
-    (
-        2,
-        3,
-        // Targets gain a vantage so central instances can hold satellite
-        // series next to their own. Rounds, aggregates, and events keep
-        // referencing target ids, so only this table is rebuilt. Rows from
-        // before multi-vantage land under the empty name; the local
-        // instance claims them at startup (set_local_vantage).
-        "
-     PRAGMA foreign_keys=OFF;
-     CREATE TABLE targets_v3 (
-         id INTEGER PRIMARY KEY,
-         vantage TEXT NOT NULL,
-         host TEXT NOT NULL,
-         protocol TEXT NOT NULL,
-         port INTEGER NOT NULL,
-         UNIQUE (vantage, host, protocol, port)
-     );
-     INSERT INTO targets_v3 (id, vantage, host, protocol, port)
-       SELECT id, '', host, protocol, port FROM targets;
-     DROP TABLE targets;
-     ALTER TABLE targets_v3 RENAME TO targets;
-     PRAGMA foreign_keys=ON;
-     UPDATE schema_migrations SET version = 3;
-     ",
-    ),
-];
 
 #[cfg(test)]
 mod tests {
@@ -1227,58 +1167,23 @@ mod tests {
     }
 
     #[test]
-    fn migrates_a_version_one_database_and_backfills_markers() {
-        let path = std::env::temp_dir().join(format!("hoptic-migration-{}.db", std::process::id()));
+    fn an_unknown_schema_version_is_rejected_with_instructions() {
+        let path = std::env::temp_dir().join(format!("hoptic-squash-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         {
             let conn = Connection::open(&path).unwrap();
             conn.execute_batch(
                 "CREATE TABLE schema_migrations (version INTEGER NOT NULL);
-                 INSERT INTO schema_migrations (version) VALUES (1);
-                 CREATE TABLE targets (
-                     id INTEGER PRIMARY KEY,
-                     host TEXT NOT NULL,
-                     protocol TEXT NOT NULL,
-                     port INTEGER NOT NULL,
-                     UNIQUE (host, protocol, port)
-                 );
-                 CREATE TABLE agg_hourly (
-                     target_id INTEGER NOT NULL REFERENCES targets(id),
-                     addr TEXT NOT NULL,
-                     hour INTEGER NOT NULL,
-                     samples INTEGER NOT NULL,
-                     timeouts INTEGER NOT NULL,
-                     p50_us INTEGER, p95_us INTEGER, p99_us INTEGER, jitter_us INTEGER,
-                     PRIMARY KEY (target_id, addr, hour)
-                 );
-                 INSERT INTO targets (id, host, protocol, port) VALUES (1, '1.1.1.1', 'icmp', 0);
-                 INSERT INTO agg_hourly (target_id, addr, hour, samples, timeouts)
-                     VALUES (1, '1.1.1.1', 3600000000, 3, 1);
-                 PRAGMA foreign_keys=ON;",
+                 INSERT INTO schema_migrations (version) VALUES (1);",
             )
             .unwrap();
         }
-        let store = Store::open(&path).unwrap();
-        let version: i64 = store
-            .conn
-            .query_row("SELECT version FROM schema_migrations", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
-        let marked: i64 = store
-            .conn
-            .query_row(
-                "SELECT hour FROM rolled_hours WHERE target_id = 1",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(
-            marked, 3_600_000_000,
-            "existing aggregates are marked as rolled"
-        );
-        drop(store);
+        let error = match Store::open(&path) {
+            Ok(_) => panic!("an unknown schema version must be rejected"),
+            Err(err) => err.to_string(),
+        };
+        assert!(error.contains("another build"), "{error}");
+        assert!(error.contains("start fresh"), "{error}");
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
@@ -1476,95 +1381,8 @@ mod tests {
     }
 
     #[test]
-    fn a_version_two_database_migrates_to_vantage_identities() {
-        let path = std::env::temp_dir().join(format!("hoptic-v3-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        {
-            let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE schema_migrations (version INTEGER NOT NULL);
-                 INSERT INTO schema_migrations (version) VALUES (2);
-                 CREATE TABLE targets (
-                     id INTEGER PRIMARY KEY,
-                     host TEXT NOT NULL,
-                     protocol TEXT NOT NULL,
-                     port INTEGER NOT NULL,
-                     UNIQUE (host, protocol, port)
-                 );
-                 INSERT INTO targets (id, host, protocol, port) VALUES (1, '1.1.1.1', 'icmp', 0);
-                 CREATE TABLE rounds (
-                     id INTEGER PRIMARY KEY,
-                     target_id INTEGER NOT NULL REFERENCES targets(id),
-                     probed_addr TEXT NOT NULL,
-                     completed_at INTEGER NOT NULL,
-                     duration_ms INTEGER NOT NULL,
-                     reason TEXT NOT NULL,
-                     hop_count INTEGER NOT NULL,
-                     route_hash TEXT NOT NULL,
-                     asn_hash TEXT
-                 );
-                 INSERT INTO rounds (id, target_id, probed_addr, completed_at, duration_ms,
-                                     reason, hop_count, route_hash)
-                     VALUES (1, 1, '1.1.1.1', 1000, 30, 'target_found', 1, 'x');
-                 CREATE TABLE hops (
-                     id INTEGER PRIMARY KEY,
-                     round_id INTEGER NOT NULL REFERENCES rounds(id) ON DELETE CASCADE,
-                     ttl INTEGER NOT NULL,
-                     addr TEXT,
-                     reply_kind TEXT,
-                     destination INTEGER NOT NULL,
-                     rtt_us INTEGER,
-                     hostname TEXT,
-                     asn INTEGER,
-                     asn_org TEXT,
-                     latitude REAL,
-                     longitude REAL,
-                     city TEXT,
-                     country TEXT,
-                     UNIQUE (round_id, ttl)
-                 );
-                 INSERT INTO hops (round_id, ttl, addr, reply_kind, destination, rtt_us)
-                     VALUES (1, 1, '1.1.1.1', 'echo', 1, 1000);
-                 PRAGMA foreign_keys=ON;",
-            )
-            .unwrap();
-        }
-        let mut store = Store::open(&path).unwrap();
-        let version: i64 = store
-            .conn
-            .query_row("SELECT version FROM schema_migrations", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
-        // pre-multi-vantage rows sit under the empty name until claimed
-        assert!(
-            store
-                .recent_rounds("desk", "1.1.1.1", "icmp", 0, 5)
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(
-            store
-                .recent_rounds("", "1.1.1.1", "icmp", 0, 5)
-                .unwrap()
-                .len(),
-            1
-        );
-        // claiming moves history to the local vantage
-        store.set_local_vantage("desk").unwrap();
-        assert_eq!(
-            store
-                .recent_rounds("desk", "1.1.1.1", "icmp", 0, 5)
-                .unwrap()
-                .len(),
-            1
-        );
-        assert!(
-            store
-                .recent_rounds("", "1.1.1.1", "icmp", 0, 5)
-                .unwrap()
-                .is_empty()
-        );
-        // satellite identities are visible to a central instance
+    fn local_and_satellite_series_stay_separate_in_one_database() {
+        let mut store = Store::open_in_memory().unwrap();
         store
             .insert_round(&completed(
                 2_000,
@@ -1592,13 +1410,12 @@ mod tests {
                 0
             )]
         );
-        // local and satellite series stay separate
         assert_eq!(
             store
-                .recent_rounds("desk", "1.1.1.1", "icmp", 0, 10)
+                .recent_rounds(VANTAGE, "1.1.1.1", "icmp", 0, 10)
                 .unwrap()
                 .len(),
-            2
+            1
         );
         assert_eq!(
             store
@@ -1607,9 +1424,5 @@ mod tests {
                 .len(),
             1
         );
-        drop(store);
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-        }
     }
 }
