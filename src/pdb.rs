@@ -123,7 +123,12 @@ impl IxpTable {
         let ix_names: HashMap<i64, String> = ix.data.into_iter().map(|i| (i.id, i.name)).collect();
         let mut entries = Vec::with_capacity(pfx.data.len());
         for pfx in pfx.data {
-            let Some(network) = pfx.prefix.parse::<IpAddr>().ok() else {
+            // the API writes "206.223.115.0/24"; split before parsing,
+            // because IpAddr rejects CIDR notation wholesale
+            let Some((address, _)) = pfx.prefix.split_once('/') else {
+                continue;
+            };
+            let Some(network) = address.parse::<IpAddr>().ok() else {
                 continue;
             };
             let ix_id = lan_to_ix.get(&pfx.ixlan_id).copied();
@@ -238,7 +243,8 @@ mod tests {
             entries: entries
                 .iter()
                 .map(|(prefix, name)| {
-                    let network = prefix.split_once('/').unwrap().0.parse().unwrap();
+                    let address = prefix.split_once('/').unwrap().0;
+                    let network = address.parse().unwrap();
                     Entry {
                         network,
                         bits: prefix_bits(prefix, network).unwrap(),
@@ -310,6 +316,37 @@ mod tests {
             v6_table.lookup(&IpAddr::V6(Ipv6Addr::LOCALHOST)),
             Some("v6 default")
         );
+    }
+
+    #[test]
+    fn a_real_dump_loads_and_matches_a_known_exchange_port() {
+        // A regression test for the loader: prefixes arrive as
+        // "206.223.115.0/24" and IpAddr rejects CIDR notation, so the
+        // address must be split out before parsing.
+        let dir = std::env::temp_dir().join(format!("hoptic-pdb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("peeringdb-ixpfx.json"),
+            r#"{"data":[{"ixlan_id":7,"prefix":"195.69.144.0/22"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("peeringdb-ixlan.json"),
+            r#"{"data":[{"id":7,"ix_id":42}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("peeringdb-ix.json"),
+            r#"{"data":[{"id":42,"name":"AMS-IX"}]}"#,
+        )
+        .unwrap();
+        let table = IxpTable::load(&dir).expect("table loads");
+        assert_eq!(table.entries.len(), 1);
+        assert_eq!(
+            table.lookup(&IpAddr::V4(Ipv4Addr::new(195, 69, 147, 53))),
+            Some("AMS-IX")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
