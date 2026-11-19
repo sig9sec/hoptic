@@ -44,6 +44,24 @@
 # account_id = "YOUR_ACCOUNT_ID"
 # license_key = "YOUR_LICENSE_KEY"
 
+# This instance's name in multi-vantage data. Defaults to the hostname.
+# Must not contain '|'.
+# vantage = "desk"
+
+# Push this instance's rounds to a central hoptic (satellite side).
+# [push]
+# url = "http://central-host:7700"
+# token = "shared-secret"
+
+# Accept rounds from satellite hoptics (central side). Receiving requires
+# a token and allows binding the web UI beyond loopback, because the
+# satellites have to reach this instance. Use a reverse proxy or a VPN
+# for TLS; the token travels as a bearer header over whatever transport
+# wraps the URL. Changing push/receive needs a restart.
+# [receive]
+# enabled = true
+# token = "shared-secret"
+
 # Defaults for every target. A target can override any of these.
 [probe]
 round_duration = "30s"

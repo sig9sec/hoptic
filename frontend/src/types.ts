@@ -26,6 +26,7 @@ export interface Round {
 
 export interface TargetInfo {
   id: string;
+  vantage: string;
   host: string;
   protocol: string;
   port: number;
@@ -67,7 +68,13 @@ export interface HopSeriesPoint {
 }
 
 export type ServerMessage =
-  | { type: "snapshot"; now_ms: number; targets: SnapshotTarget[]; events: EventInfo[] }
+  | {
+      type: "snapshot";
+      now_ms: number;
+      local_vantage: string;
+      targets: SnapshotTarget[];
+      events: EventInfo[];
+    }
   | { type: "round"; target_id: string; round: Round }
   | { type: "event"; event: EventInfo }
   | {

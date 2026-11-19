@@ -34,6 +34,11 @@ pub struct AppState {
     pub read: Arc<Mutex<crate::store::Store>>,
     pub geo: Arc<(PathBuf, PathBuf)>,
     pub ad_hoc: Arc<AtomicUsize>,
+    /// The writer channel, for ingesting satellite rounds. `None` when
+    /// this instance does not receive pushes.
+    pub writer: Option<std::sync::mpsc::SyncSender<crate::serve::WriterMsg>>,
+    /// Required bearer token for /api/ingest.
+    pub receive_token: Option<String>,
 }
 
 #[derive(RustEmbed)]
@@ -56,6 +61,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/hopseries", get(api_hopseries))
         .route("/api/probe", post(api_probe))
         .route("/api/mtu", post(api_mtu))
+        .route("/api/ingest", post(api_ingest))
         .route("/metrics", get(metrics))
         .route("/basemap/world.pmtiles", get(basemap))
         .route("/ws", get(ws_upgrade))
@@ -74,12 +80,16 @@ struct RoundsQuery {
 
 /// History for the replay view: the rounds of one target ending at `until`.
 async fn api_rounds(State(state): State<AppState>, Query(query): Query<RoundsQuery>) -> Response {
-    let Some((host, protocol, port)) = split_identity(&query.target) else {
-        return (StatusCode::BAD_REQUEST, "target must be host|protocol|port").into_response();
+    let Some((vantage, host, protocol, port)) = crate::live::split_identity(&query.target) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "target must be vantage|host|protocol|port",
+        )
+            .into_response();
     };
     let limit = query.limit.unwrap_or(crate::live::RING_ROUNDS).min(500);
     let store = state.read.lock().expect("read store poisoned");
-    match store.rounds_before(&host, &protocol, port, query.until, limit) {
+    match store.rounds_before(&vantage, &host, &protocol, port, query.until, limit) {
         Ok(rounds) => (
             [(header::CONTENT_TYPE, "application/json")],
             [(header::CACHE_CONTROL, "no-store")],
@@ -88,17 +98,6 @@ async fn api_rounds(State(state): State<AppState>, Query(query): Query<RoundsQue
             .into_response(),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")).into_response(),
     }
-}
-
-fn split_identity(target: &str) -> Option<(String, String, u16)> {
-    let mut parts = target.splitn(3, '|');
-    let host = parts.next()?;
-    let protocol = parts.next()?;
-    let port = parts.next()?.parse().ok()?;
-    if host.is_empty() || protocol.is_empty() {
-        return None;
-    }
-    Some((host.to_string(), protocol.to_string(), port))
 }
 
 #[derive(Debug, Deserialize)]
@@ -111,12 +110,16 @@ struct RoutesQuery {
 
 /// The route history strip: consecutive runs of an unchanged path.
 async fn api_routes(State(state): State<AppState>, Query(query): Query<RoutesQuery>) -> Response {
-    let Some((host, protocol, port)) = split_identity(&query.target) else {
-        return (StatusCode::BAD_REQUEST, "target must be host|protocol|port").into_response();
+    let Some((vantage, host, protocol, port)) = crate::live::split_identity(&query.target) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "target must be vantage|host|protocol|port",
+        )
+            .into_response();
     };
     let limit = query.limit.unwrap_or(2000).min(10_000);
     let store = state.read.lock().expect("read store poisoned");
-    match store.route_runs(&host, &protocol, port, limit) {
+    match store.route_runs(&vantage, &host, &protocol, port, limit) {
         Ok(runs) => (
             [(header::CONTENT_TYPE, "application/json")],
             [(header::CACHE_CONTROL, "no-store")],
@@ -140,13 +143,17 @@ async fn api_hopseries(
     State(state): State<AppState>,
     Query(query): Query<HopSeriesQuery>,
 ) -> Response {
-    let Some((host, protocol, port)) = split_identity(&query.target) else {
-        return (StatusCode::BAD_REQUEST, "target must be host|protocol|port").into_response();
+    let Some((vantage, host, protocol, port)) = crate::live::split_identity(&query.target) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "target must be vantage|host|protocol|port",
+        )
+            .into_response();
     };
     let hours = query.hours.unwrap_or(24).clamp(1, 168);
     let since = crate::live::now_ms() - hours * 3_600_000;
     let store = state.read.lock().expect("read store poisoned");
-    match store.hop_series(&host, &protocol, port, since) {
+    match store.hop_series(&vantage, &host, &protocol, port, since) {
         Ok(points) => (
             [(header::CONTENT_TYPE, "application/json")],
             [(header::CACHE_CONTROL, "no-store")],
@@ -337,6 +344,89 @@ async fn api_mtu(
         Ok(Err(err)) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")).into_response(),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")).into_response(),
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct IngestBody {
+    vantage: String,
+    rounds: Vec<IngestRound>,
+}
+
+#[derive(Debug, Deserialize)]
+struct IngestRound {
+    host: String,
+    protocol: String,
+    port: u16,
+    round: crate::live::LiveRound,
+}
+
+/// Receive rounds from a satellite hoptic. Rounds go through the writer
+/// like local ones - single writer, ordered with everything else - except
+/// they are never analyzed: events fire on the satellite that measured
+/// them. `try_send` gives natural backpressure: a busy writer answers 503
+/// and the satellite retries with its backlog intact.
+async fn api_ingest(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<IngestBody>,
+) -> Response {
+    let (Some(token), Some(writer)) = (state.receive_token.as_deref(), state.writer.as_ref())
+    else {
+        return (StatusCode::NOT_FOUND, "not receiving").into_response();
+    };
+    if !bearer_matches(&headers, token) {
+        return (StatusCode::UNAUTHORIZED, "bad token").into_response();
+    }
+    let vantage = body.vantage.trim();
+    if vantage.is_empty() || vantage.contains('|') || vantage.len() > 63 {
+        return (StatusCode::BAD_REQUEST, "invalid vantage").into_response();
+    }
+    if body.rounds.len() > 128 {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "too many rounds").into_response();
+    }
+    let items: Vec<crate::push::PushItem> = body
+        .rounds
+        .into_iter()
+        .map(|round| crate::push::PushItem {
+            vantage: vantage.to_string(),
+            host: round.host,
+            protocol: round.protocol,
+            port: round.port,
+            round: round.round,
+        })
+        .collect();
+    let count = items.len();
+    match writer.try_send(crate::serve::WriterMsg::Ingest(items)) {
+        Ok(()) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            format!("{{\"stored\":{count}}}"),
+        )
+            .into_response(),
+        Err(std::sync::mpsc::TrySendError::Full(_)) => {
+            (StatusCode::SERVICE_UNAVAILABLE, "writer busy, retry").into_response()
+        }
+        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, "writer gone").into_response()
+        }
+    }
+}
+
+/// Bearer-token check that does not leak the expected value through
+/// timing: compare digest-folded bytes.
+fn bearer_matches(headers: &axum::http::HeaderMap, expected: &str) -> bool {
+    let Some(value) = headers.get("authorization").and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let Some(provided) = value.strip_prefix("Bearer ") else {
+        return false;
+    };
+    // Fold the difference over both strings; equal strings fold to zero.
+    let mut difference = u8::try_from(provided.len() ^ expected.len()).unwrap_or(u8::MAX);
+    for (a, b) in provided.bytes().zip(expected.bytes()) {
+        difference |= a ^ b;
+    }
+    difference == 0
 }
 
 async fn index() -> Response {
@@ -536,19 +626,40 @@ mod tests {
 
     fn state() -> (AppState, Router) {
         let state = AppState {
-            live: Arc::new(Mutex::new(LiveState::new())),
+            live: Arc::new(Mutex::new(LiveState::new("desk"))),
             events: broadcast::channel(8).0,
             read: Arc::new(Mutex::new(crate::store::Store::open_in_memory().unwrap())),
             geo: Arc::new((PathBuf::new(), PathBuf::new())),
             ad_hoc: Arc::new(AtomicUsize::new(0)),
+            writer: None,
+            receive_token: None,
         };
         let router = router(state.clone());
         (state, router)
     }
 
+    /// A receiving instance: token-checked, writer wired.
+    fn receiving(
+        token: &str,
+    ) -> (
+        AppState,
+        Router,
+        std::sync::mpsc::Receiver<crate::serve::WriterMsg>,
+    ) {
+        let (tx, rx) = std::sync::mpsc::sync_channel(4);
+        let state = AppState {
+            receive_token: Some(token.to_string()),
+            writer: Some(tx),
+            ..state().0
+        };
+        let router = router(state.clone());
+        (state, router, rx)
+    }
+
     fn info(host: &str) -> TargetInfo {
         TargetInfo {
-            id: format!("{host}|icmp|0"),
+            id: format!("desk|{host}|icmp|0"),
+            vantage: "desk".to_string(),
             host: host.to_string(),
             protocol: "icmp".to_string(),
             port: 0,
@@ -624,6 +735,7 @@ mod tests {
             for i in 0..5u64 {
                 store
                     .insert_round(&CompletedRound {
+                        vantage: "desk".to_string(),
                         host: "1.1.1.1".to_string(),
                         protocol: ProbeProtocol::Icmp,
                         port: 0,
@@ -653,7 +765,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/rounds?target=1.1.1.1|icmp|0")
+                    .uri("/api/rounds?target=desk%7C1.1.1.1%7Cicmp%7C0")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -671,7 +783,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri(format!(
-                        "/api/rounds?target=1.1.1.1|icmp|0&until={until}&limit=2"
+                        "/api/rounds?target=desk%7C1.1.1.1%7Cicmp%7C0&until={until}&limit=2"
                     ))
                     .body(Body::empty())
                     .unwrap(),
@@ -775,7 +887,7 @@ mod tests {
                 kind: "unreachable".to_string(),
                 message: "m".to_string(),
                 detail: None,
-                target_id: Some("1.1.1.1|icmp|0".to_string()),
+                target_id: Some("desk|1.1.1.1|icmp|0".to_string()),
             });
         }
         let response = router
@@ -804,7 +916,7 @@ mod tests {
         .unwrap();
         assert!(text.contains("hoptic_targets 1\n"), "{text}");
         assert!(
-            text.contains(r#"hoptic_target_rounds_total{target="1.1.1.1|icmp|0"} 0"#),
+            text.contains(r#"hoptic_target_rounds_total{target="desk|1.1.1.1|icmp|0"} 0"#),
             "{text}"
         );
         assert!(
@@ -854,6 +966,7 @@ mod tests {
             let mut store = state.read.lock().unwrap();
             store
                 .insert_round(&CompletedRound {
+                    vantage: "desk".to_string(),
                     host: "1.1.1.1".to_string(),
                     protocol: ProbeProtocol::Icmp,
                     port: 0,
@@ -882,7 +995,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/hopseries?target=1.1.1.1%7Cicmp%7C0&hours=24")
+                    .uri("/api/hopseries?target=desk%7C1.1.1.1%7Cicmp%7C0&hours=24")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -938,6 +1051,119 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn api_ingest_requires_a_token_and_a_receiving_instance() {
+        let body = serde_json::json!({
+            "vantage": "sat",
+            "rounds": []
+        })
+        .to_string();
+        // not receiving: 404
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ingest")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        // receiving but wrong token: 401
+        let (_, router, rx) = receiving("secret");
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ingest")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        // right token: rounds queue to the writer
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ingest")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer secret")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "vantage": "sat",
+                            "rounds": [{
+                                "host": "1.1.1.1", "protocol": "icmp", "port": 0,
+                                "round": {
+                                    "completed_at_ms": 1, "duration_ms": 30,
+                                    "reason": "target_found", "target_found": true,
+                                    "probed_addr": "1.1.1.1", "hops": []
+                                }
+                            }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        match rx.recv() {
+            Ok(crate::serve::WriterMsg::Ingest(items)) => {
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].vantage, "sat");
+                assert_eq!(items[0].host, "1.1.1.1");
+            }
+            other => panic!("expected an ingest message, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn api_ingest_rejects_an_invalid_vantage() {
+        let (_, router, _rx) = receiving("secret");
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ingest")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer secret")
+                    .body(Body::from(
+                        serde_json::json!({ "vantage": "bad|name", "rounds": [] }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn bearer_tokens_match_without_timing_leaks() {
+        let headers = |value: &str| {
+            let mut map = axum::http::HeaderMap::new();
+            if !value.is_empty() {
+                map.insert(
+                    "authorization",
+                    axum::http::HeaderValue::from_str(value).unwrap(),
+                );
+            }
+            map
+        };
+        assert!(bearer_matches(&headers("Bearer secret"), "secret"));
+        assert!(!bearer_matches(&headers("Bearer wrong"), "secret"));
+        assert!(!bearer_matches(&headers("secret"), "secret"));
+        assert!(!bearer_matches(&headers(""), "secret"));
+        assert!(!bearer_matches(&headers("Bearer secret"), "secre"));
     }
 
     #[tokio::test]

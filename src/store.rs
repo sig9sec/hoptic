@@ -30,6 +30,9 @@ pub struct Store {
 
 /// One completed round, already enriched, ready to store.
 pub struct CompletedRound {
+    /// Vantage this round was measured from: local probes use the local
+    /// name, ingested rounds carry the satellite's.
+    pub vantage: String,
     pub host: String,
     pub protocol: ProbeProtocol,
     pub port: u16,
@@ -134,38 +137,84 @@ impl Store {
             .context("count rounds")
     }
 
+    /// Resolve a (vantage, host, protocol, port) identity to its database
+    /// row, if any rounds exist for it.
+    fn target_id(
+        &self,
+        vantage: &str,
+        host: &str,
+        protocol: &str,
+        port: u16,
+    ) -> anyhow::Result<Option<i64>> {
+        self.conn
+            .query_row(
+                "SELECT id FROM targets
+                 WHERE vantage = ?1 AND host = ?2 AND protocol = ?3 AND port = ?4",
+                params![vantage, host, protocol, port],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("find target")
+    }
+
+    /// Claim the pre-multi-vantage rows for this instance's vantage name
+    /// (the v3 migration stores them under an empty name).
+    pub fn set_local_vantage(&mut self, name: &str) -> anyhow::Result<()> {
+        let count = self.conn.execute(
+            "UPDATE targets SET vantage = ?1 WHERE vantage = ''",
+            params![name],
+        )?;
+        if count > 0 {
+            tracing::info!(count, vantage = %name, "claimed pre-multi-vantage targets");
+        }
+        Ok(())
+    }
+
+    /// Identities this database knows about that were not measured by the
+    /// local vantage: the satellite targets a central instance shows.
+    pub fn remote_targets(
+        &self,
+        local: &str,
+    ) -> anyhow::Result<Vec<(String, String, String, u16)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT vantage, host, protocol, port FROM targets
+             WHERE vantage != ?1 ORDER BY vantage, host",
+        )?;
+        let rows = stmt
+            .query_map(params![local], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()
+            .context("load remote targets")?;
+        Ok(rows)
+    }
+
     /// The most recent rounds for a target identity, oldest first, with the
     /// enrichment that was snapshotted onto each hop. Hydrates the live
     /// view after a restart. An identity with no stored rounds is empty.
     pub fn recent_rounds(
         &self,
+        vantage: &str,
         host: &str,
         protocol: &str,
         port: u16,
         limit: usize,
     ) -> anyhow::Result<Vec<crate::live::LiveRound>> {
-        self.rounds_before(host, protocol, port, None, limit)
+        self.rounds_before(vantage, host, protocol, port, None, limit)
     }
 
     /// Rounds completed at or before `before_ms` (None means now), for the
     /// replay view.
     pub fn rounds_before(
         &self,
+        vantage: &str,
         host: &str,
         protocol: &str,
         port: u16,
         before_ms: Option<i64>,
         limit: usize,
     ) -> anyhow::Result<Vec<crate::live::LiveRound>> {
-        let target_id: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT id FROM targets WHERE host = ?1 AND protocol = ?2 AND port = ?3",
-                params![host, protocol, port],
-                |row| row.get(0),
-            )
-            .optional()
-            .context("find target")?;
+        let target_id = self.target_id(vantage, host, protocol, port)?;
         let Some(target_id) = target_id else {
             return Ok(Vec::new());
         };
@@ -248,6 +297,7 @@ impl Store {
     /// database row, like rounds are.
     pub fn insert_event(
         &mut self,
+        vantage: &str,
         host: &str,
         protocol: &str,
         port: u16,
@@ -256,13 +306,14 @@ impl Store {
     ) -> anyhow::Result<i64> {
         let tx = self.conn.transaction()?;
         tx.execute(
-            "INSERT INTO targets (host, protocol, port) VALUES (?1, ?2, ?3)
-             ON CONFLICT (host, protocol, port) DO NOTHING",
-            params![host, protocol, port],
+            "INSERT INTO targets (vantage, host, protocol, port) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (vantage, host, protocol, port) DO NOTHING",
+            params![vantage, host, protocol, port],
         )?;
         let target_id: i64 = tx.query_row(
-            "SELECT id FROM targets WHERE host = ?1 AND protocol = ?2 AND port = ?3",
-            params![host, protocol, port],
+            "SELECT id FROM targets
+             WHERE vantage = ?1 AND host = ?2 AND protocol = ?3 AND port = ?4",
+            params![vantage, host, protocol, port],
             |row| row.get(0),
         )?;
         tx.execute(
@@ -287,14 +338,15 @@ impl Store {
     pub fn recent_events(&self, limit: usize) -> anyhow::Result<Vec<crate::live::EventInfo>> {
         let mut stmt = self.conn.prepare(
             "SELECT e.id, e.at, e.severity, e.kind, e.message, e.detail,
-                    t.host, t.protocol, t.port
+                    t.vantage, t.host, t.protocol, t.port
              FROM events e LEFT JOIN targets t ON t.id = e.target_id
              ORDER BY e.id DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
-            let host: Option<String> = row.get(6)?;
-            let protocol: Option<String> = row.get(7)?;
-            let port: Option<u16> = row.get(8)?;
+            let row_vantage: Option<String> = row.get(6)?;
+            let host: Option<String> = row.get(7)?;
+            let protocol: Option<String> = row.get(8)?;
+            let port: Option<u16> = row.get(9)?;
             Ok(crate::live::EventInfo {
                 id: row.get(0)?,
                 at_ms: row.get(1)?,
@@ -302,9 +354,9 @@ impl Store {
                 kind: row.get(3)?,
                 message: row.get(4)?,
                 detail: row.get(5)?,
-                target_id: match (host, protocol, port) {
-                    (Some(host), Some(protocol), Some(port)) => {
-                        Some(crate::live::identity(&host, &protocol, port))
+                target_id: match (row_vantage, host, protocol, port) {
+                    (Some(row_vantage), Some(host), Some(protocol), Some(port)) => {
+                        Some(crate::live::identity(&row_vantage, &host, &protocol, port))
                     }
                     _ => None,
                 },
@@ -317,20 +369,13 @@ impl Store {
     /// the route history strip. A recurring path appears as separate runs.
     pub fn route_runs(
         &self,
+        vantage: &str,
         host: &str,
         protocol: &str,
         port: u16,
         limit_rounds: usize,
     ) -> anyhow::Result<Vec<RouteRun>> {
-        let target_id: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT id FROM targets WHERE host = ?1 AND protocol = ?2 AND port = ?3",
-                params![host, protocol, port],
-                |row| row.get(0),
-            )
-            .optional()
-            .context("find target")?;
+        let target_id = self.target_id(vantage, host, protocol, port)?;
         let Some(target_id) = target_id else {
             return Ok(Vec::new());
         };
@@ -368,6 +413,7 @@ impl Store {
     /// Hourly per-hop aggregates for the long-term charts, oldest first.
     pub fn hop_series(
         &self,
+        vantage: &str,
         host: &str,
         protocol: &str,
         port: u16,
@@ -377,11 +423,11 @@ impl Store {
             "SELECT a.addr, a.hour, a.samples, a.timeouts, a.p50_us, a.p95_us, a.p99_us, a.jitter_us
              FROM agg_hourly a
              JOIN targets t ON t.id = a.target_id
-             WHERE t.host = ?1 AND t.protocol = ?2 AND t.port = ?3 AND a.hour >= ?4
+             WHERE t.vantage = ?1 AND t.host = ?2 AND t.protocol = ?3 AND t.port = ?4 AND a.hour >= ?5
              ORDER BY a.addr, a.hour",
         )?;
         let rows = stmt
-            .query_map(params![host, protocol, port, since_ms], |row| {
+            .query_map(params![vantage, host, protocol, port, since_ms], |row| {
                 Ok(HopSeriesPoint {
                     addr: row.get(0)?,
                     hour_ms: row.get(1)?,
@@ -509,7 +555,7 @@ impl Store {
             self.conn.execute_batch(SCHEMA).context("create schema")?;
             return Ok(());
         }
-        let version: i64 =
+        let mut version: i64 =
             self.conn
                 .query_row("SELECT version FROM schema_migrations", [], |row| {
                     row.get(0)
@@ -520,6 +566,7 @@ impl Store {
                     .execute_batch(migration)
                     .with_context(|| format!("migrate database from version {from} to {to}"))?;
                 tracing::info!("database migrated to schema version {to}");
+                version = *to;
             }
         }
         let version: i64 =
@@ -543,13 +590,24 @@ fn insert_round(tx: &Transaction<'_>, round: &CompletedRound) -> anyhow::Result<
         );
     }
     tx.execute(
-        "INSERT INTO targets (host, protocol, port) VALUES (?1, ?2, ?3)
-         ON CONFLICT (host, protocol, port) DO NOTHING",
-        params![round.host, round.protocol.as_str(), round.port],
+        "INSERT INTO targets (vantage, host, protocol, port) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (vantage, host, protocol, port) DO NOTHING",
+        params![
+            round.vantage,
+            round.host,
+            round.protocol.as_str(),
+            round.port
+        ],
     )?;
     let target_id: i64 = tx.query_row(
-        "SELECT id FROM targets WHERE host = ?1 AND protocol = ?2 AND port = ?3",
-        params![round.host, round.protocol.as_str(), round.port],
+        "SELECT id FROM targets
+         WHERE vantage = ?1 AND host = ?2 AND protocol = ?3 AND port = ?4",
+        params![
+            round.vantage,
+            round.host,
+            round.protocol.as_str(),
+            round.port
+        ],
         |row| row.get(0),
     )?;
     tx.execute(
@@ -829,14 +887,15 @@ const SCHEMA: &str = "
 CREATE TABLE schema_migrations (
     version INTEGER NOT NULL
 );
-INSERT INTO schema_migrations (version) VALUES (2);
+INSERT INTO schema_migrations (version) VALUES (3);
 
 CREATE TABLE targets (
     id INTEGER PRIMARY KEY,
+    vantage TEXT NOT NULL,
     host TEXT NOT NULL,
     protocol TEXT NOT NULL,
     port INTEGER NOT NULL,
-    UNIQUE (host, protocol, port)
+    UNIQUE (vantage, host, protocol, port)
 );
 
 CREATE TABLE rounds (
@@ -903,13 +962,14 @@ CREATE TABLE rolled_hours (
 ";
 
 /// Current schema version.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 /// Ordered migrations: (from, to, sql).
-const MIGRATIONS: &[(i64, i64, &str)] = &[(
-    1,
-    2,
-    "
+const MIGRATIONS: &[(i64, i64, &str)] = &[
+    (
+        1,
+        2,
+        "
      CREATE TABLE rolled_hours (
          target_id INTEGER NOT NULL REFERENCES targets(id),
          hour INTEGER NOT NULL,
@@ -919,12 +979,41 @@ const MIGRATIONS: &[(i64, i64, &str)] = &[(
        SELECT DISTINCT target_id, hour FROM agg_hourly;
      UPDATE schema_migrations SET version = 2;
      ",
-)];
+    ),
+    (
+        2,
+        3,
+        // Targets gain a vantage so central instances can hold satellite
+        // series next to their own. Rounds, aggregates, and events keep
+        // referencing target ids, so only this table is rebuilt. Rows from
+        // before multi-vantage land under the empty name; the local
+        // instance claims them at startup (set_local_vantage).
+        "
+     PRAGMA foreign_keys=OFF;
+     CREATE TABLE targets_v3 (
+         id INTEGER PRIMARY KEY,
+         vantage TEXT NOT NULL,
+         host TEXT NOT NULL,
+         protocol TEXT NOT NULL,
+         port INTEGER NOT NULL,
+         UNIQUE (vantage, host, protocol, port)
+     );
+     INSERT INTO targets_v3 (id, vantage, host, protocol, port)
+       SELECT id, '', host, protocol, port FROM targets;
+     DROP TABLE targets;
+     ALTER TABLE targets_v3 RENAME TO targets;
+     PRAGMA foreign_keys=ON;
+     UPDATE schema_migrations SET version = 3;
+     ",
+    ),
+];
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::probe::ReplyKind;
+
+    const VANTAGE: &str = "desk";
     use std::net::Ipv4Addr;
     use std::time::Duration;
 
@@ -956,6 +1045,7 @@ mod tests {
     ) -> CompletedRound {
         let completed_at = UNIX_EPOCH + Duration::from_millis(at_ms as u64);
         CompletedRound {
+            vantage: VANTAGE.to_string(),
             host: "1.1.1.1".to_string(),
             protocol: ProbeProtocol::Icmp,
             port: 0,
@@ -1207,7 +1297,7 @@ mod tests {
         let store = Store::open_readonly(&path).unwrap();
         assert!(
             store
-                .recent_rounds("1.1.1.1", "icmp", 0, 5)
+                .recent_rounds(VANTAGE, "1.1.1.1", "icmp", 0, 5)
                 .unwrap()
                 .is_empty()
         );
@@ -1228,10 +1318,10 @@ mod tests {
         };
         let now = 2_000_000_000_000;
         store
-            .insert_event("1.1.1.1", "icmp", 0, &event, 1_000)
+            .insert_event(VANTAGE, "1.1.1.1", "icmp", 0, &event, 1_000)
             .unwrap();
         store
-            .insert_event("1.1.1.1", "icmp", 0, &event, now)
+            .insert_event(VANTAGE, "1.1.1.1", "icmp", 0, &event, now)
             .unwrap();
         store
             .maintain(now, Duration::from_secs(7 * 24 * 60 * 60))
@@ -1264,7 +1354,9 @@ mod tests {
                 ))
                 .unwrap();
         }
-        let rounds = store.recent_rounds("1.1.1.1", "icmp", 0, 2).unwrap();
+        let rounds = store
+            .recent_rounds(VANTAGE, "1.1.1.1", "icmp", 0, 2)
+            .unwrap();
         assert_eq!(rounds.len(), 2, "limit applies");
         assert_eq!(
             rounds[0].hops[0].rtt_us,
@@ -1283,7 +1375,7 @@ mod tests {
         );
         assert!(
             store
-                .recent_rounds("9.9.9.9", "icmp", 0, 5)
+                .recent_rounds(VANTAGE, "9.9.9.9", "icmp", 0, 5)
                 .unwrap()
                 .is_empty(),
             "unknown identity hydrates empty"
@@ -1323,7 +1415,9 @@ mod tests {
                 ))
                 .unwrap();
         }
-        let runs = store.route_runs("1.1.1.1", "icmp", 0, 100).unwrap();
+        let runs = store
+            .route_runs(VANTAGE, "1.1.1.1", "icmp", 0, 100)
+            .unwrap();
         assert_eq!(runs.len(), 2, "a recurring path is a separate run");
         assert_eq!(runs[0].rounds, 2);
         assert_eq!(runs[0].hop_count, 1);
@@ -1331,7 +1425,10 @@ mod tests {
         assert_eq!(runs[1].hop_count, 2);
         assert!(runs[0].end_ms < runs[1].start_ms);
         assert_eq!(
-            store.route_runs("9.9.9.9", "icmp", 0, 10).unwrap().len(),
+            store
+                .route_runs(VANTAGE, "9.9.9.9", "icmp", 0, 10)
+                .unwrap()
+                .len(),
             0,
             "unknown identity is empty"
         );
@@ -1354,14 +1451,16 @@ mod tests {
         store
             .maintain(hour + HOUR_MS + 1, Duration::from_secs(7 * 24 * 60 * 60))
             .unwrap();
-        let points = store.hop_series("1.1.1.1", "icmp", 0, hour - 1).unwrap();
+        let points = store
+            .hop_series(VANTAGE, "1.1.1.1", "icmp", 0, hour - 1)
+            .unwrap();
         assert_eq!(points.len(), 2);
         assert_eq!(points[0].addr, "1.1.1.1");
         assert_eq!(points[0].p50_us, Some(10_000));
         // a window that starts after the data is empty
         assert!(
             store
-                .hop_series("1.1.1.1", "icmp", 0, hour + 2 * HOUR_MS)
+                .hop_series(VANTAGE, "1.1.1.1", "icmp", 0, hour + 2 * HOUR_MS)
                 .unwrap()
                 .is_empty()
         );
@@ -1374,5 +1473,143 @@ mod tests {
         assert_eq!(percentile(&values, 0.95), Some(40));
         assert_eq!(percentile(&[], 0.50), None);
         assert_eq!(mean_abs_diff(&[10, 30, 20]), Some(15));
+    }
+
+    #[test]
+    fn a_version_two_database_migrates_to_vantage_identities() {
+        let path = std::env::temp_dir().join(format!("hoptic-v3-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER NOT NULL);
+                 INSERT INTO schema_migrations (version) VALUES (2);
+                 CREATE TABLE targets (
+                     id INTEGER PRIMARY KEY,
+                     host TEXT NOT NULL,
+                     protocol TEXT NOT NULL,
+                     port INTEGER NOT NULL,
+                     UNIQUE (host, protocol, port)
+                 );
+                 INSERT INTO targets (id, host, protocol, port) VALUES (1, '1.1.1.1', 'icmp', 0);
+                 CREATE TABLE rounds (
+                     id INTEGER PRIMARY KEY,
+                     target_id INTEGER NOT NULL REFERENCES targets(id),
+                     probed_addr TEXT NOT NULL,
+                     completed_at INTEGER NOT NULL,
+                     duration_ms INTEGER NOT NULL,
+                     reason TEXT NOT NULL,
+                     hop_count INTEGER NOT NULL,
+                     route_hash TEXT NOT NULL,
+                     asn_hash TEXT
+                 );
+                 INSERT INTO rounds (id, target_id, probed_addr, completed_at, duration_ms,
+                                     reason, hop_count, route_hash)
+                     VALUES (1, 1, '1.1.1.1', 1000, 30, 'target_found', 1, 'x');
+                 CREATE TABLE hops (
+                     id INTEGER PRIMARY KEY,
+                     round_id INTEGER NOT NULL REFERENCES rounds(id) ON DELETE CASCADE,
+                     ttl INTEGER NOT NULL,
+                     addr TEXT,
+                     reply_kind TEXT,
+                     destination INTEGER NOT NULL,
+                     rtt_us INTEGER,
+                     hostname TEXT,
+                     asn INTEGER,
+                     asn_org TEXT,
+                     latitude REAL,
+                     longitude REAL,
+                     city TEXT,
+                     country TEXT,
+                     UNIQUE (round_id, ttl)
+                 );
+                 INSERT INTO hops (round_id, ttl, addr, reply_kind, destination, rtt_us)
+                     VALUES (1, 1, '1.1.1.1', 'echo', 1, 1000);
+                 PRAGMA foreign_keys=ON;",
+            )
+            .unwrap();
+        }
+        let mut store = Store::open(&path).unwrap();
+        let version: i64 = store
+            .conn
+            .query_row("SELECT version FROM schema_migrations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        // pre-multi-vantage rows sit under the empty name until claimed
+        assert!(
+            store
+                .recent_rounds("desk", "1.1.1.1", "icmp", 0, 5)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .recent_rounds("", "1.1.1.1", "icmp", 0, 5)
+                .unwrap()
+                .len(),
+            1
+        );
+        // claiming moves history to the local vantage
+        store.set_local_vantage("desk").unwrap();
+        assert_eq!(
+            store
+                .recent_rounds("desk", "1.1.1.1", "icmp", 0, 5)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            store
+                .recent_rounds("", "1.1.1.1", "icmp", 0, 5)
+                .unwrap()
+                .is_empty()
+        );
+        // satellite identities are visible to a central instance
+        store
+            .insert_round(&completed(
+                2_000,
+                vec![hop(1, Some(addr([192, 168, 0, 1])), Some(1))],
+                vec![enrichment(None)],
+            ))
+            .unwrap();
+        let remote = CompletedRound {
+            vantage: "sat".to_string(),
+            host: "1.1.1.1".to_string(),
+            ..completed(
+                3_000,
+                vec![hop(1, Some(addr([192, 168, 0, 2])), Some(2))],
+                vec![enrichment(None)],
+            )
+        };
+        store.insert_round(&remote).unwrap();
+        let remotes = store.remote_targets(VANTAGE).unwrap();
+        assert_eq!(
+            remotes,
+            vec![(
+                "sat".to_string(),
+                "1.1.1.1".to_string(),
+                "icmp".to_string(),
+                0
+            )]
+        );
+        // local and satellite series stay separate
+        assert_eq!(
+            store
+                .recent_rounds("desk", "1.1.1.1", "icmp", 0, 10)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            store
+                .recent_rounds("sat", "1.1.1.1", "icmp", 0, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 }

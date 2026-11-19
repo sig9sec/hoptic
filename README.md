@@ -52,6 +52,25 @@ systemctl --user enable --now hoptic
 The unit assumes the config at `~/hoptic/config.toml`; edit the service file
 if yours lives elsewhere. Logs: `journalctl --user -u hoptic -f`.
 
+## Multi-vantage
+
+Several hoptics can watch the same targets from different networks and
+give you the comparison one vantage point cannot: where paths diverge,
+and whether an outage is on your side or the target's.
+
+- Every instance has a `vantage` name (default: hostname).
+- A **satellite** sets `[push] url` and `token`, and forwards each of its
+  stored rounds - enrichment already applied - to the central instance.
+  Delivery is best-effort with a bounded backlog, so a central outage
+  does not gap its database.
+- The **central** instance sets `[receive] enabled` and `token`, which
+  also allows binding beyond loopback (satellites must reach it; put a
+  reverse proxy or WireGuard in front for TLS). Ingested rounds are
+  stored and shown like local ones - table, heatmap, map, replay,
+  charts, metrics - and the map overlays every vantage's current path
+  for the selected host. Analysis stays on the satellite: events fire
+  where the target is configured.
+
 ## Notifications
 
 Events can reach you outside the browser. All channels are configured in

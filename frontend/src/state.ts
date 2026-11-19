@@ -24,6 +24,7 @@ class Store {
   probes = new Map<string, RunningProbe>();
   selected: string | null = null;
   connection: Connection = "connecting";
+  localVantage = "";
   private listeners: Array<() => void> = [];
 
   subscribe(fn: () => void): void {
@@ -38,10 +39,15 @@ class Store {
     return this.targets.find((target) => target.id === this.selected) ?? null;
   }
 
-  applySnapshot(targets: SnapshotTarget[], events: EventInfo[]): void {
+  applySnapshot(
+    targets: SnapshotTarget[],
+    events: EventInfo[],
+    localVantage: string,
+  ): void {
     const stillThere = targets.some((target) => target.id === this.selected);
     this.targets = targets;
     this.events = events;
+    this.localVantage = localVantage;
     if (!stillThere) {
       this.selected = targets[0]?.id ?? null;
     }
@@ -149,7 +155,7 @@ export function connect(): void {
       return;
     }
     if (message.type === "snapshot") {
-      store.applySnapshot(message.targets, message.events);
+      store.applySnapshot(message.targets, message.events, message.local_vantage);
     } else if (message.type === "round") {
       if (!store.applyRound(message.target_id, message.round)) {
         socket.close();

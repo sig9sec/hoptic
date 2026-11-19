@@ -22,8 +22,12 @@ pub const RING_ROUNDS: usize = 90;
 /// Everything the UI knows about a target, except its rounds.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TargetInfo {
-    /// Identity: `{host}|{protocol}|{port}`, stable across restarts.
+    /// Identity: `{vantage}|{host}|{protocol}|{port}`, stable across
+    /// restarts.
     pub id: String,
+    /// The vantage this target is measured from; the local instance's
+    /// name for its own targets, the satellite's name for ingested ones.
+    pub vantage: String,
     pub host: String,
     pub protocol: String,
     pub port: u16,
@@ -35,9 +39,10 @@ pub struct TargetInfo {
 }
 
 impl TargetInfo {
-    pub fn from_config(target: &TargetConfig) -> Self {
+    pub fn from_config(vantage: &str, target: &TargetConfig) -> Self {
         Self {
-            id: identity(&target.host, target.protocol.as_str(), target.port),
+            id: identity(vantage, &target.host, target.protocol.as_str(), target.port),
+            vantage: vantage.to_string(),
             host: target.host.clone(),
             protocol: target.protocol.as_str().to_string(),
             port: target.port,
@@ -45,17 +50,51 @@ impl TargetInfo {
             probed_addr: None,
         }
     }
+
+    /// A target announced by a satellite, whose round cadence the central
+    /// instance does not know.
+    pub fn remote(vantage: &str, host: &str, protocol: &str, port: u16) -> Self {
+        Self {
+            id: identity(vantage, host, protocol, port),
+            vantage: vantage.to_string(),
+            host: host.to_string(),
+            protocol: protocol.to_string(),
+            port,
+            round_ms: 0,
+            probed_addr: None,
+        }
+    }
 }
 
-/// The identity string shared by the config, the store, and the UI.
-pub fn identity(host: &str, protocol: &str, port: u16) -> String {
-    format!("{host}|{protocol}|{port}")
+/// The identity string shared by the config, the store, and the UI:
+/// `vantage|host|protocol|port`.
+pub fn identity(vantage: &str, host: &str, protocol: &str, port: u16) -> String {
+    format!("{vantage}|{host}|{protocol}|{port}")
+}
+
+/// Split an identity string back into its parts.
+pub fn split_identity(id: &str) -> Option<(String, String, String, u16)> {
+    let mut parts = id.splitn(4, '|');
+    let vantage = parts.next()?;
+    let host = parts.next()?;
+    let protocol = parts.next()?;
+    let port = parts.next()?.parse().ok()?;
+    if vantage.is_empty() || host.is_empty() || protocol.is_empty() {
+        return None;
+    }
+    Some((
+        vantage.to_string(),
+        host.to_string(),
+        protocol.to_string(),
+        port,
+    ))
 }
 
 /// One round as the UI receives it: the probe outcome with enrichment
 /// zipped in. Enrichment is snapshotted at store time, so a later geo
-/// database update does not rewrite history.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+/// database update does not rewrite history. It deserializes too, because
+/// satellites push rounds to a central instance in this exact shape.
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
 pub struct LiveRound {
     pub completed_at_ms: i64,
     pub duration_ms: i64,
@@ -96,9 +135,62 @@ impl LiveRound {
                 .collect(),
         }
     }
+
+    /// Convert back into probe and enrichment types, for storing an
+    /// ingested round. Address and reply strings round-trip our own
+    /// serialization, so parsing cannot fail in practice; anything that
+    /// does becomes a timeout hop rather than an error.
+    pub fn into_parts(self) -> (crate::probe::RoundData, Vec<HopEnrichment>) {
+        let hops = self
+            .hops
+            .iter()
+            .map(|hop| crate::probe::HopSample {
+                ttl: hop.ttl,
+                addr: hop.addr.as_deref().and_then(|addr| addr.parse().ok()),
+                rtt: hop
+                    .rtt_us
+                    .map(|us| std::time::Duration::from_micros(us.max(0) as u64)),
+                destination: hop.destination,
+                reply: hop.reply.as_deref().and_then(parse_reply_kind),
+            })
+            .collect();
+        let reason = match self.reason.as_str() {
+            "target_found" => crate::probe::RoundReason::TargetFound,
+            _ => crate::probe::RoundReason::TimeLimitExceeded,
+        };
+        let round = crate::probe::RoundData {
+            target_found: self.target_found,
+            reason,
+            hops,
+        };
+        let enrichment = self
+            .hops
+            .into_iter()
+            .map(|hop| HopEnrichment {
+                hostname: hop.hostname,
+                asn: hop.asn,
+                asn_org: hop.asn_org,
+                latitude: hop.latitude,
+                longitude: hop.longitude,
+                city: hop.city,
+                country: hop.country,
+            })
+            .collect();
+        (round, enrichment)
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+fn parse_reply_kind(raw: &str) -> Option<crate::probe::ReplyKind> {
+    match raw {
+        "time_exceeded" => Some(crate::probe::ReplyKind::TimeExceeded),
+        "echo" => Some(crate::probe::ReplyKind::EchoReply),
+        "unreachable" => Some(crate::probe::ReplyKind::Unreachable),
+        "transport" => Some(crate::probe::ReplyKind::Transport),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
 pub struct LiveHop {
     pub ttl: u8,
     pub addr: Option<String>,
@@ -138,6 +230,8 @@ pub enum WsOut {
     /// (SIGHUP).
     Snapshot {
         now_ms: i64,
+        /// This instance's vantage name, so the UI can label the others.
+        local_vantage: String,
         targets: Vec<SnapshotTarget>,
         events: Vec<EventInfo>,
     },
@@ -171,14 +265,21 @@ pub struct SnapshotTarget {
     pub rounds: Vec<LiveRound>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct LiveState {
+    local_vantage: String,
     targets: Vec<LiveTarget>,
     events: std::collections::VecDeque<EventInfo>,
     /// Counters for the /metrics endpoint. Reset on restart; counters,
     /// not gauges, so scrapes see increases.
     rounds_total: std::collections::HashMap<String, u64>,
     events_total: std::collections::HashMap<(String, String), u64>,
+}
+
+impl Default for LiveState {
+    fn default() -> Self {
+        Self::new("local")
+    }
 }
 
 #[derive(Debug)]
@@ -188,37 +289,77 @@ struct LiveTarget {
 }
 
 impl LiveState {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(local_vantage: &str) -> Self {
+        Self {
+            local_vantage: local_vantage.to_string(),
+            targets: Vec::new(),
+            events: std::collections::VecDeque::new(),
+            rounds_total: std::collections::HashMap::new(),
+            events_total: std::collections::HashMap::new(),
+        }
     }
 
-    /// Replace the target list. Rounds of known ids are kept; entries that
-    /// are gone from the list are dropped. Returns the ids that were newly
-    /// added, so the caller can hydrate them from the store.
+    /// Announce the local target list. Local targets are replaced by the
+    /// list (removed ones disappear); remote targets - ingested from
+    /// satellites - are preserved, since only their own instance decides
+    /// when they stop. Returns newly created ids, for hydration.
     pub fn set_targets(&mut self, infos: Vec<TargetInfo>) -> Vec<String> {
         let mut added = Vec::new();
         let mut next = Vec::with_capacity(infos.len());
         for info in infos {
-            if let Some(position) = self
+            if info.vantage != self.local_vantage {
+                match self
+                    .targets
+                    .iter()
+                    .position(|target| target.info.id == info.id)
+                {
+                    Some(position) => {
+                        let mut existing = self.targets.remove(position);
+                        let probed_addr = existing.info.probed_addr.clone();
+                        existing.info = info;
+                        existing.info.probed_addr = probed_addr;
+                        next.push(existing);
+                    }
+                    None => {
+                        added.push(info.id.clone());
+                        next.push(LiveTarget {
+                            info,
+                            rounds: VecDeque::new(),
+                        });
+                    }
+                }
+                continue;
+            }
+            match self
                 .targets
                 .iter()
                 .position(|target| target.info.id == info.id)
             {
-                let mut existing = self.targets.remove(position);
-                // A known target keeps its rounds and last address; only
-                // the config-sourced fields move.
-                let probed_addr = existing.info.probed_addr.clone();
-                existing.info = info;
-                existing.info.probed_addr = probed_addr;
-                next.push(existing);
-            } else {
-                added.push(info.id.clone());
-                next.push(LiveTarget {
-                    info,
-                    rounds: VecDeque::new(),
-                });
+                Some(position) => {
+                    let mut existing = self.targets.remove(position);
+                    // A known target keeps its rounds and last address; only
+                    // the config-sourced fields move.
+                    let probed_addr = existing.info.probed_addr.clone();
+                    existing.info = info;
+                    existing.info.probed_addr = probed_addr;
+                    next.push(existing);
+                }
+                None => {
+                    added.push(info.id.clone());
+                    next.push(LiveTarget {
+                        info,
+                        rounds: VecDeque::new(),
+                    });
+                }
             }
         }
+        // Local entries not in the list are dropped; remote ones survive.
+        let mut kept: Vec<LiveTarget> = self
+            .targets
+            .drain(..)
+            .filter(|target| target.info.vantage != self.local_vantage)
+            .collect();
+        next.append(&mut kept);
         self.targets = next;
         added
     }
@@ -237,10 +378,28 @@ impl LiveState {
         }
     }
 
-    /// Append a stored round. Rounds for targets that are not in the list
-    /// are dropped: they belong to a removed target finishing its last
-    /// round (still stored on disk, just no longer shown live).
+    /// Append a stored round. A round for an unknown *local* id is
+    /// dropped: it belongs to a removed target finishing its last round
+    /// (still stored on disk, just no longer shown live). A round for an
+    /// unknown *remote* id creates that satellite target on demand -
+    /// ingest is the only way remote targets appear.
     pub fn push_round(&mut self, target_id: &str, round: LiveRound) {
+        let is_known = self
+            .targets
+            .iter()
+            .any(|target| target.info.id == target_id);
+        if !is_known {
+            let Some((vantage, host, protocol, port)) = split_identity(target_id) else {
+                return;
+            };
+            if vantage == self.local_vantage {
+                return;
+            }
+            self.targets.push(LiveTarget {
+                info: TargetInfo::remote(&vantage, &host, &protocol, port),
+                rounds: VecDeque::new(),
+            });
+        }
         if let Some(target) = self
             .targets
             .iter_mut()
@@ -279,6 +438,7 @@ impl LiveState {
     pub fn snapshot(&self) -> WsOut {
         WsOut::Snapshot {
             now_ms: unix_ms(std::time::SystemTime::now()),
+            local_vantage: self.local_vantage.clone(),
             targets: self
                 .targets
                 .iter()
@@ -391,7 +551,8 @@ mod tests {
 
     fn info(host: &str, round_ms: u64) -> TargetInfo {
         TargetInfo {
-            id: identity(host, "icmp", 0),
+            id: identity("desk", host, "icmp", 0),
+            vantage: "desk".to_string(),
             host: host.to_string(),
             protocol: "icmp".to_string(),
             port: 0,
@@ -426,10 +587,10 @@ mod tests {
 
     #[test]
     fn set_targets_keeps_rounds_and_reports_new_ids() {
-        let mut state = LiveState::new();
+        let mut state = LiveState::new("desk");
         let added = state.set_targets(vec![info("1.1.1.1", 30_000)]);
-        assert_eq!(added, vec![identity("1.1.1.1", "icmp", 0)]);
-        state.push_round(&identity("1.1.1.1", "icmp", 0), round(1, "1.1.1.1"));
+        assert_eq!(added, vec![identity("desk", "1.1.1.1", "icmp", 0)]);
+        state.push_round(&identity("desk", "1.1.1.1", "icmp", 0), round(1, "1.1.1.1"));
 
         // Same id, new round_ms: rounds and last address survive.
         let added = state.set_targets(vec![info("1.1.1.1", 60_000)]);
@@ -444,7 +605,7 @@ mod tests {
 
         // A removed target disappears; a new one is reported for hydration.
         let added = state.set_targets(vec![info("8.8.8.8", 30_000)]);
-        assert_eq!(added, vec![identity("8.8.8.8", "icmp", 0)]);
+        assert_eq!(added, vec![identity("desk", "8.8.8.8", "icmp", 0)]);
         let WsOut::Snapshot { targets, .. } = state.snapshot() else {
             panic!("expected snapshot");
         };
@@ -453,10 +614,48 @@ mod tests {
     }
 
     #[test]
-    fn rounds_for_unknown_targets_are_dropped() {
-        let mut state = LiveState::new();
+    fn ingested_rounds_create_remote_targets_that_local_reloads_preserve() {
+        let mut state = LiveState::new("desk");
         state.set_targets(vec![info("1.1.1.1", 30_000)]);
-        state.push_round(&identity("9.9.9.9", "icmp", 0), round(1, "9.9.9.9"));
+        // a satellite round arrives for a target never announced
+        let sat_id = identity("sat", "1.1.1.1", "icmp", 0);
+        state.push_round(&sat_id, round(1, "1.1.1.1"));
+        let WsOut::Snapshot { targets, .. } = state.snapshot() else {
+            panic!("expected snapshot");
+        };
+        assert_eq!(targets.len(), 2, "the remote ring appears on demand");
+        assert_eq!(targets[1].info.vantage, "sat");
+        assert_eq!(targets[1].rounds.len(), 1);
+
+        // a config reload (SIGHUP) replaces local targets but keeps remote
+        state.set_targets(vec![info("9.9.9.9", 30_000)]);
+        let WsOut::Snapshot { targets, .. } = state.snapshot() else {
+            panic!("expected snapshot");
+        };
+        let ids: Vec<&String> = targets.iter().map(|t| &t.info.id).collect();
+        assert_eq!(ids, vec![&identity("desk", "9.9.9.9", "icmp", 0), &sat_id]);
+        assert_eq!(targets[1].rounds.len(), 1, "the remote ring survives");
+    }
+
+    #[test]
+    fn a_local_round_never_creates_its_own_target() {
+        let mut state = LiveState::new("desk");
+        state.set_targets(vec![info("1.1.1.1", 30_000)]);
+        state.push_round(&identity("desk", "9.9.9.9", "icmp", 0), round(1, "9.9.9.9"));
+        let WsOut::Snapshot { targets, .. } = state.snapshot() else {
+            panic!("expected snapshot");
+        };
+        assert!(
+            targets.iter().all(|t| t.rounds.is_empty()),
+            "a removed local target's last round creates nothing"
+        );
+    }
+
+    #[test]
+    fn rounds_for_unknown_targets_are_dropped() {
+        let mut state = LiveState::new("desk");
+        state.set_targets(vec![info("1.1.1.1", 30_000)]);
+        state.push_round(&identity("desk", "9.9.9.9", "icmp", 0), round(1, "9.9.9.9"));
         let WsOut::Snapshot { targets, .. } = state.snapshot() else {
             panic!("expected snapshot");
         };
@@ -468,13 +667,16 @@ mod tests {
 
     #[test]
     fn the_ring_is_bounded_and_history_is_attached_once() {
-        let mut state = LiveState::new();
+        let mut state = LiveState::new("desk");
         state.set_targets(vec![info("1.1.1.1", 30_000)]);
         for i in 0..(RING_ROUNDS + 10) {
-            state.push_round(&identity("1.1.1.1", "icmp", 0), round(i as i64, "1.1.1.1"));
+            state.push_round(
+                &identity("desk", "1.1.1.1", "icmp", 0),
+                round(i as i64, "1.1.1.1"),
+            );
         }
         state.attach_history(
-            &identity("1.1.1.1", "icmp", 0),
+            &identity("desk", "1.1.1.1", "icmp", 0),
             VecDeque::from(vec![round(-1, "1.1.1.1")]),
         );
         let WsOut::Snapshot { targets, .. } = state.snapshot() else {
@@ -490,15 +692,19 @@ mod tests {
 
     #[test]
     fn snapshot_json_is_valid_and_tagged() {
-        let mut state = LiveState::new();
+        let mut state = LiveState::new("desk");
         state.set_targets(vec![info("1.1.1.1", 30_000)]);
         let json: serde_json::Value = serde_json::from_str(&state.snapshot_json()).unwrap();
         assert_eq!(json["type"], "snapshot");
+        assert_eq!(json["local_vantage"], "desk");
         assert!(json["now_ms"].is_i64());
-        assert_eq!(json["targets"][0]["id"], identity("1.1.1.1", "icmp", 0));
+        assert_eq!(
+            json["targets"][0]["id"],
+            identity("desk", "1.1.1.1", "icmp", 0)
+        );
 
         let round = WsOut::Round {
-            target_id: identity("1.1.1.1", "icmp", 0),
+            target_id: identity("desk", "1.1.1.1", "icmp", 0),
             round: round(1, "1.1.1.1"),
         };
         let json: serde_json::Value =

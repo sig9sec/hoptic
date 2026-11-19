@@ -90,7 +90,18 @@ async function switchView(next: View): Promise<void> {
     const map = await ensureMap();
     map.setVisible(true);
     const target = store.selectedTarget();
-    if (target) map.setPath(target.id, target.rounds);
+    if (target) {
+      map.setPath(target.id, target.rounds);
+      const others = store.targets.filter(
+        (other) =>
+          other.id !== target.id &&
+          other.host === target.host &&
+          other.rounds.length > 0,
+      );
+      map.setOverlays(
+        others.map((other) => ({ vantage: other.vantage, rounds: other.rounds })),
+      );
+    }
   } else {
     mapHandle?.setVisible(false);
   }
@@ -145,7 +156,7 @@ function render(): void {
 function renderSidebar(): void {
   connDot.className = `dot ${store.connection}`;
   connDot.title = store.connection;
-  const items = store.targets.map((target) => {
+  const items = sortedTargets().map((target) => {
     const button = document.createElement("button");
     button.type = "button";
     button.className = target.id === store.selected ? "target selected" : "target";
@@ -171,7 +182,7 @@ function renderSidebar(): void {
 /** Per-second refresh of just the freshness text and health dots. */
 function tickSidebar(): void {
   const buttons = targetList.querySelectorAll("button.target");
-  store.targets.forEach((target, index) => {
+  sortedTargets().forEach((target, index) => {
     const button = buttons[index];
     if (!button) return;
     const meta = button.querySelector(".target-meta");
@@ -187,12 +198,31 @@ function sidebarMeta(target: ClientTarget): string {
     target.protocol === "icmp" ? "icmp" : `${target.protocol}:${target.port}`;
   const last = target.rounds[target.rounds.length - 1];
   const when = last ? `${secondsAgo(last.completed_at_ms)} ago` : "waiting";
-  return `${mode} - ${when}`;
+  const where =
+    target.vantage === store.localVantage ? "" : `${target.vantage} - `;
+  return `${where}${mode} - ${when}`;
+}
+
+/** Local vantage first, then satellites grouped by name. */
+function sortedTargets(): ClientTarget[] {
+  return [...store.targets].sort((a, b) => {
+    const aLocal = a.vantage === store.localVantage ? 0 : 1;
+    const bLocal = b.vantage === store.localVantage ? 0 : 1;
+    return aLocal - bLocal || a.vantage.localeCompare(b.vantage);
+  });
 }
 
 function health(target: ClientTarget): string {
   const last = target.rounds[target.rounds.length - 1];
   if (!last) return "gray";
+  // A satellite that stopped pushing looks like a stopped clock: its
+  // "last round" ages out rather than flapping red.
+  if (
+    target.vantage !== store.localVantage &&
+    Date.now() - last.completed_at_ms > 5 * Math.max(target.round_ms, 60_000)
+  ) {
+    return "gray";
+  }
   if (last.target_found) return "green";
   return last.hops.some((hop) => hop.addr !== null) ? "yellow" : "red";
 }
@@ -214,7 +244,21 @@ function renderMain(): void {
   hookRowClicks();
   applyRowHighlight();
   renderHeatmap(heatCanvas, rounds, tooltip);
-  if (view === "map" && mapHandle) mapHandle.setPath(target.id, target.rounds);
+  if (view === "map" && mapHandle) {
+    mapHandle.setPath(target.id, target.rounds);
+    // other vantages measuring the same host draw behind, for comparison
+    const others = store.targets.filter(
+      (other) =>
+        other.id !== target.id &&
+        other.host === target.host &&
+        other.protocol === target.protocol &&
+        other.port === target.port &&
+        other.rounds.length > 0,
+    );
+    mapHandle.setOverlays(
+      others.map((other) => ({ vantage: other.vantage, rounds: other.rounds })),
+    );
+  }
   if (view === "events") renderFeed(eventFeed, eventsFilter.checked);
   if (view === "probe") renderProbe();
   if (view === "charts" && chartsHandle) chartsHandle.refresh(target.id);
@@ -327,6 +371,12 @@ function renderHeader(target: ClientTarget): void {
   }
   const h1 = document.createElement("h1");
   h1.textContent = target.host;
+  if (target.vantage !== store.localVantage) {
+    const vantage = document.createElement("span");
+    vantage.className = "vantage-tag";
+    vantage.textContent = `from ${target.vantage}`;
+    h1.append(vantage);
+  }
   const p = document.createElement("p");
   p.textContent = parts.join(" - ");
   targetHeader.replaceChildren(h1, p);

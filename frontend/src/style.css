@@ -411,6 +411,21 @@ ul.feed {
   background: var(--blue);
 }
 
+/* remote-vantage tag in the header and sidebar */
+
+.vantage-tag {
+  display: inline-block;
+  margin-left: 10px;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel-2);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 500;
+  vertical-align: middle;
+}
+
 /* highlighted table row */
 
 tr.highlighted td {

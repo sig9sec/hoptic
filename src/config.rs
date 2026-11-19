@@ -30,8 +30,30 @@ pub struct Config {
     pub web: WebConfig,
     pub analyze: AnalyzeConfig,
     pub notify: crate::notify::NotifyConfig,
+    /// This instance's name in multi-vantage data; defaults to the
+    /// hostname.
+    pub vantage: String,
+    /// Push completed rounds to a central hoptic.
+    pub push: Option<PushConfig>,
+    /// Accept rounds from satellite hoptics.
+    pub receive: Option<ReceiveConfig>,
     pub geo: Option<GeoCredentials>,
     pub targets: Vec<TargetConfig>,
+}
+
+/// Satellite side of multi-vantage: where to push rounds.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PushConfig {
+    pub url: String,
+    pub token: String,
+}
+
+/// Central side of multi-vantage: accepting rounds from satellites.
+/// Receiving requires a token and lifts the loopback-only web binding,
+/// because a satellite on another machine has to reach this one.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ReceiveConfig {
+    pub token: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +83,23 @@ impl std::fmt::Debug for GeoCredentials {
     }
 }
 
+impl std::fmt::Debug for PushConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PushConfig")
+            .field("url", &self.url)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ReceiveConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReceiveConfig")
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
 impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Config")
@@ -69,6 +108,9 @@ impl std::fmt::Debug for Config {
             .field("web", &self.web)
             .field("analyze", &self.analyze)
             .field("notify", &self.notify)
+            .field("vantage", &self.vantage)
+            .field("push", &self.push)
+            .field("receive", &self.receive)
             .field("geo", &self.geo)
             .field("targets", &self.targets)
             .finish()
@@ -179,18 +221,38 @@ pub fn parse(text: &str) -> anyhow::Result<Config> {
             retention.as_secs()
         );
     }
+    let listen = match file.web.as_ref().and_then(|web| web.listen.as_deref()) {
+        Some(raw) => parse_listen(raw)?,
+        None => parse_listen(DEFAULT_WEB_LISTEN)?,
+    };
+    let receive = match file.receive {
+        Some(receive) => {
+            if receive.enabled {
+                let token = require_nonempty(receive.token.trim(), "receive.token")?;
+                Some(ReceiveConfig { token })
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+    // The UI is unauthenticated, so loopback-only is the rule - unless
+    // this instance receives pushes from satellites on other machines,
+    // which is the one reason to bind wider. A token is required then.
+    if receive.is_none() && !listen.ip().is_loopback() {
+        anyhow::bail!(
+            "web.listen {} is not a loopback address and the UI has no authentication; \
+             set [receive] enabled with a token to accept remote satellites",
+            listen
+        );
+    }
     Ok(Config {
         data_dir: match file.data_dir.as_deref() {
             Some(raw) => expand_path(raw),
             None => default_data_dir(),
         },
         retention,
-        web: WebConfig {
-            listen: match file.web.as_ref().and_then(|web| web.listen.as_deref()) {
-                Some(raw) => parse_listen(raw)?,
-                None => parse_listen(DEFAULT_WEB_LISTEN)?,
-            },
-        },
+        web: WebConfig { listen },
         analyze: AnalyzeConfig {
             consecutive_rounds: match file.analyze.as_ref().and_then(|a| a.rounds) {
                 Some(rounds) => {
@@ -203,6 +265,19 @@ pub fn parse(text: &str) -> anyhow::Result<Config> {
             },
         },
         notify: build_notify(file.notify)?,
+        vantage: match file.vantage.as_deref() {
+            Some(raw) => validate_vantage(raw)?,
+            None => default_vantage(),
+        },
+        push: match file.push {
+            Some(push) => {
+                let url = require_nonempty(push.url.trim(), "push.url")?;
+                let token = require_nonempty(push.token.trim(), "push.token")?;
+                Some(PushConfig { url, token })
+            }
+            None => None,
+        },
+        receive,
         geo: match file.geo {
             Some(geo) => Some(build_geo(geo)?),
             None => None,
@@ -212,16 +287,26 @@ pub fn parse(text: &str) -> anyhow::Result<Config> {
 }
 
 fn parse_listen(raw: &str) -> anyhow::Result<SocketAddr> {
-    let listen = SocketAddr::from_str(raw.trim()).map_err(|_| {
+    SocketAddr::from_str(raw.trim()).map_err(|_| {
         anyhow!("web.listen {raw} is not an ip:port address like \"{DEFAULT_WEB_LISTEN}\"")
-    })?;
-    if !listen.ip().is_loopback() {
-        anyhow::bail!(
-            "web.listen {} is not a loopback address; hoptic serves an unauthenticated UI",
-            listen
-        );
+    })
+}
+
+/// The vantage name travels inside the wire identity string, so '|' is
+/// off the table, like it is for hostnames.
+fn validate_vantage(raw: &str) -> anyhow::Result<String> {
+    let name = raw.trim();
+    if name.is_empty() || name.len() > 63 || name.contains('|') || name.contains(char::is_control) {
+        anyhow::bail!("vantage must be 1-63 characters without '|' or control characters");
     }
-    Ok(listen)
+    Ok(name.to_string())
+}
+
+fn default_vantage() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .and_then(|host| validate_vantage(&host).ok())
+        .unwrap_or_else(|| "local".to_string())
 }
 
 fn build_geo(geo: FileGeo) -> anyhow::Result<GeoCredentials> {
@@ -428,6 +513,10 @@ struct ProbeDefaults {
 struct FileConfig {
     data_dir: Option<String>,
     retention: Option<String>,
+    /// This instance's name in multi-vantage data (default: hostname).
+    vantage: Option<String>,
+    push: Option<FilePush>,
+    receive: Option<FileReceive>,
     geo: Option<FileGeo>,
     probe: Option<FileProbe>,
     web: Option<FileWeb>,
@@ -435,6 +524,20 @@ struct FileConfig {
     notify: Option<FileNotify>,
     #[serde(default)]
     targets: Vec<FileTarget>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FilePush {
+    url: String,
+    token: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileReceive {
+    enabled: bool,
+    token: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -627,6 +730,115 @@ mod tests {
                 "rounds = {bad} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn vantage_defaults_to_the_hostname_and_survives_debug() {
+        let config = parse(
+            r#"
+            [[targets]]
+            host = "1.1.1.1"
+            "#,
+        )
+        .unwrap();
+        assert!(!config.vantage.is_empty());
+        assert!(!config.vantage.contains('|'));
+
+        let config = parse(
+            r#"
+            vantage = "desk"
+            [push]
+            url = "http://127.0.0.1:7700"
+            token = "shared-secret"
+            [[targets]]
+            host = "1.1.1.1"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.vantage, "desk");
+        assert_eq!(config.push.as_ref().unwrap().url, "http://127.0.0.1:7700");
+        let rendered = format!("{config:?}");
+        assert!(!rendered.contains("shared-secret"), "{rendered}");
+
+        assert!(
+            parse(
+                r#"
+            vantage = "bad|name"
+            [[targets]]
+            host = "1.1.1.1"
+            "#
+            )
+            .is_err()
+        );
+        // a push section without both url and token is rejected
+        assert!(
+            parse(
+                r#"
+            [push]
+            url = "http://127.0.0.1:7700"
+            [[targets]]
+            host = "1.1.1.1"
+            "#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn receiving_requires_a_token_and_widens_the_allowed_binding() {
+        // loopback without receiving: fine as always
+        assert!(
+            parse(
+                r#"
+            [[targets]]
+            host = "1.1.1.1"
+            "#
+            )
+            .is_ok()
+        );
+
+        // wider binding without receiving: rejected
+        assert!(
+            parse(
+                r#"
+            [web]
+            listen = "0.0.0.0:7700"
+            [[targets]]
+            host = "1.1.1.1"
+            "#
+            )
+            .is_err()
+        );
+
+        // wider binding with receiving enabled and a token: allowed
+        let config = parse(
+            r#"
+            [web]
+            listen = "0.0.0.0:7700"
+            [receive]
+            enabled = true
+            token = "satellite-secret"
+            [[targets]]
+            host = "1.1.1.1"
+            "#,
+        )
+        .unwrap();
+        assert!(config.receive.is_some());
+        let rendered = format!("{config:?}");
+        assert!(!rendered.contains("satellite-secret"), "{rendered}");
+
+        // enabled without a token: rejected
+        assert!(
+            parse(
+                r#"
+            [receive]
+            enabled = true
+            [[targets]]
+            host = "1.1.1.1"
+            "#
+            )
+            .is_err()
+        );
     }
 
     #[test]

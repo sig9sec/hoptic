@@ -40,21 +40,36 @@ pub(crate) struct RoundReport {
 /// Everything the writer thread is asked to do. The target list always
 /// precedes any rounds for it in the channel, so a round for a target the
 /// writer has never been told about is a removed target's last gasp.
-enum WriterMsg {
+pub(crate) enum WriterMsg {
     Round(RoundReport),
     Targets(Vec<TargetInfo>),
     /// Probing could not run: a resolve or send error, so no round exists.
     /// Reported at most once per round duration (see `probe_loop`).
     ProbeFailed(ProbeFailure),
+    /// Rounds received from a satellite, on their way to the store and
+    /// the live view. Analysis stays on the satellite.
+    Ingest(Vec<crate::push::PushItem>),
 }
 
-struct ProbeFailure {
+impl std::fmt::Debug for WriterMsg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Round(report) => f.debug_tuple("Round").field(&report.host).finish(),
+            Self::Targets(infos) => f.debug_tuple("Targets").field(&infos.len()).finish(),
+            Self::ProbeFailed(failure) => {
+                f.debug_tuple("ProbeFailed").field(&failure.host).finish()
+            }
+            Self::Ingest(items) => f.debug_tuple("Ingest").field(&items.len()).finish(),
+        }
+    }
+}
+
+pub(crate) struct ProbeFailure {
     host: String,
     protocol: ProbeProtocol,
     port: u16,
     reason: String,
 }
-
 struct Running {
     key: TargetKey,
     stop: Arc<AtomicBool>,
@@ -67,7 +82,8 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
     std::fs::create_dir_all(&config.data_dir)
         .with_context(|| format!("could not create {}", config.data_dir.display()))?;
     refresh_geo(&config);
-    let store = Store::open(&config.db_path())?;
+    let mut store = Store::open(&config.db_path())?;
+    store.set_local_vantage(&config.vantage)?;
     let rounds = store.round_count()?;
     tracing::info!(
         path = %config.db_path().display(),
@@ -83,19 +99,32 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stop))?;
     signal_hook::flag::register(signal_hook::consts::SIGHUP, Arc::clone(&reload))?;
 
-    let live = Arc::new(Mutex::new(LiveState::new()));
+    let vantage = config.vantage.clone();
+    let live = Arc::new(Mutex::new(LiveState::new(&vantage)));
+    let push_tx = config
+        .push
+        .clone()
+        .and_then(|push| crate::push::spawn(push, vantage.clone()));
     let (events, _) = broadcast::channel::<String>(256);
     let read_store = Store::open_readonly(&config.db_path())
         .context("open the database read-only for the web layer")?;
+    let (writer_tx, writer_rx) = mpsc::sync_channel(64);
     let server = spawn_web(
         &config.web.listen,
         Arc::clone(&live),
         events.clone(),
         Arc::new(Mutex::new(read_store)),
         Arc::new((config.city_db(), config.asn_db())),
+        if config.receive.is_some() {
+            Some(writer_tx.clone())
+        } else {
+            None
+        },
+        config.receive.as_ref().map(|receive| receive.token.clone()),
     )?;
 
-    let (tx, rx) = mpsc::sync_channel(64);
+    let tx = writer_tx;
+    let rx = writer_rx;
     let writer_stop = Arc::clone(&stop);
     let city_path = config.city_db();
     let asn_path = config.asn_db();
@@ -117,6 +146,8 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
                 events,
                 analyze_rounds,
                 notify_tx,
+                vantage,
+                push_tx,
             )
         })
         .context("spawn store thread")?;
@@ -168,6 +199,8 @@ fn spawn_web(
     events: broadcast::Sender<String>,
     read: Arc<Mutex<Store>>,
     geo: Arc<(std::path::PathBuf, std::path::PathBuf)>,
+    writer: Option<SyncSender<WriterMsg>>,
+    receive_token: Option<String>,
 ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
@@ -183,6 +216,8 @@ fn spawn_web(
         read,
         geo,
         ad_hoc: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        writer,
+        receive_token,
     });
     let server = runtime.spawn(async move {
         if let Err(err) = axum::serve(listener, app).await {
@@ -228,6 +263,8 @@ fn writer_loop(
     events: broadcast::Sender<String>,
     analyze_rounds: usize,
     notify: Option<SyncSender<Notice>>,
+    vantage: String,
+    push: Option<SyncSender<crate::push::PushItem>>,
 ) -> anyhow::Result<()> {
     let mut enricher = Enricher::open(&city_path, &asn_path);
     let mut analyzer = Analyzer::new(analyze_rounds);
@@ -245,6 +282,8 @@ fn writer_loop(
                     &live,
                     &events,
                     &notify,
+                    &vantage,
+                    &push,
                     msg,
                 );
             }
@@ -258,6 +297,8 @@ fn writer_loop(
                 &live,
                 &events,
                 &notify,
+                &vantage,
+                &push,
                 msg,
             ),
             Err(RecvTimeoutError::Timeout) => {}
@@ -276,6 +317,7 @@ fn writer_loop(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_writer_msg(
     store: &mut Store,
     enricher: &mut Enricher,
@@ -283,15 +325,26 @@ fn apply_writer_msg(
     live: &Arc<Mutex<LiveState>>,
     events: &broadcast::Sender<String>,
     notify: &Option<SyncSender<Notice>>,
+    vantage: &str,
+    push: &Option<SyncSender<crate::push::PushItem>>,
     msg: WriterMsg,
 ) {
     match msg {
-        WriterMsg::Round(report) => {
-            store_report(store, enricher, analyzer, live, events, notify, report)
+        WriterMsg::Round(report) => store_report(
+            store, enricher, analyzer, live, events, notify, vantage, push, report,
+        ),
+        WriterMsg::Ingest(items) => {
+            for item in items {
+                ingest_round(store, live, events, item);
+            }
         }
         WriterMsg::ProbeFailed(failure) => {
-            let target_id =
-                crate::live::identity(&failure.host, failure.protocol.as_str(), failure.port);
+            let target_id = crate::live::identity(
+                vantage,
+                &failure.host,
+                failure.protocol.as_str(),
+                failure.port,
+            );
             let new_events = analyzer.on_probe_failure(
                 &target_id,
                 &failure.host,
@@ -303,6 +356,7 @@ fn apply_writer_msg(
                 live,
                 events,
                 notify,
+                vantage,
                 &failure.host,
                 failure.protocol.as_str(),
                 failure.port,
@@ -310,14 +364,32 @@ fn apply_writer_msg(
                 crate::live::now_ms(),
             );
         }
-        WriterMsg::Targets(infos) => {
+        WriterMsg::Targets(local_infos) => {
+            // The announced list is this instance's config; the writer
+            // merges the satellite targets the database already knows, so
+            // a central restart shows remote rings again.
+            let mut infos = local_infos.clone();
+            match store.remote_targets(vantage) {
+                Ok(remotes) => {
+                    infos.extend(remotes.into_iter().map(|(vantage, host, protocol, port)| {
+                        TargetInfo::remote(&vantage, &host, &protocol, port)
+                    }))
+                }
+                Err(err) => tracing::warn!("could not load remote targets: {err}"),
+            }
             let ids: Vec<String> = infos.iter().map(|info| info.id.clone()).collect();
             let added = lock_live(live).set_targets(infos.clone());
             for id in &added {
                 let Some(info) = infos.iter().find(|info| &info.id == id) else {
                     continue;
                 };
-                match store.recent_rounds(&info.host, &info.protocol, info.port, RING_ROUNDS) {
+                match store.recent_rounds(
+                    &info.vantage,
+                    &info.host,
+                    &info.protocol,
+                    info.port,
+                    RING_ROUNDS,
+                ) {
                     Ok(rounds) => lock_live(live).attach_history(id, VecDeque::from(rounds)),
                     Err(err) => {
                         tracing::warn!(target = %info.host, "could not load history: {err}")
@@ -329,17 +401,23 @@ fn apply_writer_msg(
                 Ok(history) => lock_live(live).attach_events(history),
                 Err(err) => tracing::warn!("could not load event history: {err}"),
             }
-            // Targets gone from the config leave the analyzer too.
+            // Local targets gone from the config leave the analyzer too;
+            // remote targets are never analyzed here, only measured.
             analyzer.retain(&ids);
             // A restarted hoptic classifies route changes against the last
             // stored path instead of adopting whatever it sees first.
-            for info in &infos {
+            for info in &local_infos {
                 if analyzer.has_state(&info.id) {
                     continue;
                 }
-                if let Ok(rounds) =
-                    store.rounds_before(&info.host, &info.protocol, info.port, None, 1)
-                    && let Some(last) = rounds.last()
+                if let Ok(rounds) = store.rounds_before(
+                    &info.vantage,
+                    &info.host,
+                    &info.protocol,
+                    info.port,
+                    None,
+                    1,
+                ) && let Some(last) = rounds.last()
                 {
                     let path = last
                         .hops
@@ -366,6 +444,7 @@ fn publish(events: &broadcast::Sender<String>, json: String) {
     let _ = events.send(json);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn store_report(
     store: &mut Store,
     enricher: &mut Enricher,
@@ -373,6 +452,8 @@ fn store_report(
     live: &Arc<Mutex<LiveState>>,
     bus: &broadcast::Sender<String>,
     notify: &Option<SyncSender<Notice>>,
+    vantage: &str,
+    push: &Option<SyncSender<crate::push::PushItem>>,
     report: RoundReport,
 ) {
     let enrichment: Vec<HopEnrichment> = report
@@ -383,9 +464,11 @@ fn store_report(
         .collect();
     let hops = report.round.hops.len();
     let found = report.round.target_found;
-    let target_id = crate::live::identity(&report.host, report.protocol.as_str(), report.port);
+    let target_id =
+        crate::live::identity(vantage, &report.host, report.protocol.as_str(), report.port);
     let round = LiveRound::from_report(&report, &enrichment);
     let record = CompletedRound {
+        vantage: vantage.to_string(),
         host: report.host.clone(),
         protocol: report.protocol,
         port: report.port,
@@ -406,6 +489,17 @@ fn store_report(
         Err(err) => tracing::error!(target = %record.host, "insert failed: {err}"),
     }
     lock_live(live).push_round(&target_id, round.clone());
+    // A satellite forwards its own rounds after enrichment, so the
+    // central instance snapshots this vantage's view of every hop.
+    if let Some(push) = push {
+        let _ = push.try_send(crate::push::PushItem {
+            vantage: vantage.to_string(),
+            host: record.host.clone(),
+            protocol: record.protocol.as_str().to_string(),
+            port: record.port,
+            round: round.clone(),
+        });
+    }
     let message = WsOut::Round {
         target_id: target_id.clone(),
         round,
@@ -427,12 +521,58 @@ fn store_report(
         live,
         bus,
         notify,
+        vantage,
         &record.host,
         record.protocol.as_str(),
         record.port,
         events,
         at_ms,
     );
+}
+
+/// Store and broadcast one round received from a satellite. Analysis stays
+/// on the satellite: events fire once, where the target is configured.
+fn ingest_round(
+    store: &mut Store,
+    live: &Arc<Mutex<LiveState>>,
+    bus: &broadcast::Sender<String>,
+    item: crate::push::PushItem,
+) {
+    let (round_data, enrichment) = item.round.clone().into_parts();
+    let protocol = match item.protocol.as_str() {
+        "tcp" => crate::probe::ProbeProtocol::Tcp,
+        "udp" => crate::probe::ProbeProtocol::Udp,
+        _ => crate::probe::ProbeProtocol::Icmp,
+    };
+    let record = CompletedRound {
+        vantage: item.vantage.clone(),
+        host: item.host.clone(),
+        protocol,
+        port: item.port,
+        probed_addr: item
+            .round
+            .probed_addr
+            .parse()
+            .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
+        completed_at: std::time::SystemTime::UNIX_EPOCH
+            + std::time::Duration::from_millis(item.round.completed_at_ms.max(0) as u64),
+        duration: std::time::Duration::from_millis(item.round.duration_ms.max(0) as u64),
+        round: round_data,
+        enrichment,
+    };
+    if let Err(err) = store.insert_round(&record) {
+        tracing::warn!(target = %item.host, "ingest insert failed: {err}");
+        return;
+    }
+    let target_id = crate::live::identity(&item.vantage, &item.host, &item.protocol, item.port);
+    lock_live(live).push_round(&target_id, item.round.clone());
+    let message = WsOut::Round {
+        target_id,
+        round: item.round,
+    };
+    if let Ok(json) = serde_json::to_string(&message) {
+        publish(bus, json);
+    }
 }
 /// Store, publish, broadcast, and notify analysis events for one target.
 #[allow(clippy::too_many_arguments)]
@@ -441,16 +581,17 @@ fn dispatch_events(
     live: &Arc<Mutex<LiveState>>,
     bus: &broadcast::Sender<String>,
     notify: &Option<SyncSender<Notice>>,
+    vantage: &str,
     host: &str,
     protocol: &str,
     port: u16,
     events: Vec<crate::analyze::NewEvent>,
     at_ms: i64,
 ) {
-    let target_id = crate::live::identity(host, protocol, port);
+    let target_id = crate::live::identity(vantage, host, protocol, port);
     for event in events {
         let severity = event.severity.as_str();
-        match store.insert_event(host, protocol, port, &event, at_ms) {
+        match store.insert_event(vantage, host, protocol, port, &event, at_ms) {
             Ok(id) => {
                 let info = EventInfo {
                     id,
@@ -496,11 +637,12 @@ impl Supervisor {
     /// writer hydrates new targets from the database before any of their
     /// rounds can arrive.
     fn announce_targets(&self) {
+        let vantage = self.config.vantage.clone();
         let infos = self
             .config
             .targets
             .iter()
-            .map(TargetInfo::from_config)
+            .map(|target| TargetInfo::from_config(&vantage, target))
             .collect();
         if let Err(err) = self.tx.send(WriterMsg::Targets(infos)) {
             tracing::error!("could not publish the target list: {err}");
@@ -768,6 +910,8 @@ mod tests {
     use super::*;
     use crate::config::TargetConfig;
     use crate::live::{LiveState, TargetInfo};
+
+    const VANTAGE: &str = "desk";
     use crate::probe::{HopSample, ProbeProtocol, RoundData, RoundReason};
     use crate::resolve::AddressFamily;
     use crate::store::Store;
@@ -839,16 +983,18 @@ mod tests {
         let mut store = Store::open_in_memory().unwrap();
         let mut enricher = Enricher::empty();
         let mut analyzer = Analyzer::new(3);
-        let live = Arc::new(Mutex::new(LiveState::new()));
+        let live = Arc::new(Mutex::new(LiveState::new(VANTAGE)));
         let (events, mut rx) = broadcast::channel::<String>(16);
 
-        let infos = vec![TargetInfo::from_config(&target("1.1.1.1"))];
+        let infos = vec![TargetInfo::from_config(VANTAGE, &target("1.1.1.1"))];
         apply_writer_msg(
             &mut store,
             &mut enricher,
             &mut analyzer,
             &live,
             &events,
+            &None,
+            VANTAGE,
             &None,
             WriterMsg::Targets(infos.clone()),
         );
@@ -861,6 +1007,8 @@ mod tests {
             &mut analyzer,
             &live,
             &events,
+            &None,
+            VANTAGE,
             &None,
             WriterMsg::Round(report("1.1.1.1", [1, 1, 1, 1], 12)),
         );
@@ -879,7 +1027,7 @@ mod tests {
 
         // A restarted hoptic hydrates its live ring from the store through
         // the same target list message.
-        let restarted = Arc::new(Mutex::new(LiveState::new()));
+        let restarted = Arc::new(Mutex::new(LiveState::new(VANTAGE)));
         let mut fresh_analyzer = Analyzer::new(3);
         apply_writer_msg(
             &mut store,
@@ -887,6 +1035,8 @@ mod tests {
             &mut fresh_analyzer,
             &restarted,
             &events,
+            &None,
+            VANTAGE,
             &None,
             WriterMsg::Targets(infos),
         );
@@ -905,16 +1055,18 @@ mod tests {
         let mut store = Store::open_in_memory().unwrap();
         let mut enricher = Enricher::empty();
         let mut analyzer = Analyzer::new(3);
-        let live = Arc::new(Mutex::new(LiveState::new()));
+        let live = Arc::new(Mutex::new(LiveState::new(VANTAGE)));
         let (events, mut rx) = broadcast::channel::<String>(16);
 
-        let infos = vec![TargetInfo::from_config(&target("1.1.1.1"))];
+        let infos = vec![TargetInfo::from_config(VANTAGE, &target("1.1.1.1"))];
         apply_writer_msg(
             &mut store,
             &mut enricher,
             &mut analyzer,
             &live,
             &events,
+            &None,
+            VANTAGE,
             &None,
             WriterMsg::Targets(infos),
         );
@@ -927,6 +1079,8 @@ mod tests {
                 &mut analyzer,
                 &live,
                 &events,
+                &None,
+                VANTAGE,
                 &None,
                 WriterMsg::Round(blackout("1.1.1.1", [1, 1, 1, 1], i)),
             );
@@ -945,11 +1099,11 @@ mod tests {
         assert_eq!(stored[0].kind, "unreachable");
         assert_eq!(
             stored[0].target_id.as_deref(),
-            Some(crate::live::identity("1.1.1.1", "icmp", 0).as_str())
+            Some(crate::live::identity(VANTAGE, "1.1.1.1", "icmp", 0).as_str())
         );
 
         // restart: the feed rehydrates from the events table
-        let restarted = Arc::new(Mutex::new(LiveState::new()));
+        let restarted = Arc::new(Mutex::new(LiveState::new(VANTAGE)));
         let mut fresh_analyzer = Analyzer::new(3);
         apply_writer_msg(
             &mut store,
@@ -958,7 +1112,9 @@ mod tests {
             &restarted,
             &events,
             &None,
-            WriterMsg::Targets(vec![TargetInfo::from_config(&target("1.1.1.1"))]),
+            VANTAGE,
+            &None,
+            WriterMsg::Targets(vec![TargetInfo::from_config(VANTAGE, &target("1.1.1.1"))]),
         );
         let snapshot = restarted.lock().unwrap().snapshot_json();
         assert!(snapshot.contains("unreachable"), "{snapshot}");
@@ -1004,16 +1160,18 @@ mod tests {
         let mut store = Store::open_in_memory().unwrap();
         let mut enricher = Enricher::empty();
         let mut analyzer = Analyzer::new(3);
-        let live = Arc::new(Mutex::new(LiveState::new()));
+        let live = Arc::new(Mutex::new(LiveState::new(VANTAGE)));
         let (events, mut rx) = broadcast::channel::<String>(16);
 
-        let infos = vec![TargetInfo::from_config(&target("1.1.1.1"))];
+        let infos = vec![TargetInfo::from_config(VANTAGE, &target("1.1.1.1"))];
         apply_writer_msg(
             &mut store,
             &mut enricher,
             &mut analyzer,
             &live,
             &events,
+            &None,
+            VANTAGE,
             &None,
             WriterMsg::Targets(infos),
         );
@@ -1026,6 +1184,8 @@ mod tests {
                 &mut analyzer,
                 &live,
                 &events,
+                &None,
+                VANTAGE,
                 &None,
                 WriterMsg::ProbeFailed(ProbeFailure {
                     host: "1.1.1.1".to_string(),
@@ -1047,6 +1207,8 @@ mod tests {
             &live,
             &events,
             &None,
+            VANTAGE,
+            &None,
             WriterMsg::Round(report("1.1.1.1", [1, 1, 1, 1], 12)),
         );
         let _round = rx.try_recv().expect("round is broadcast");
@@ -1061,15 +1223,17 @@ mod tests {
         let mut store = Store::open_in_memory().unwrap();
         let mut enricher = Enricher::empty();
         let mut analyzer = Analyzer::new(3);
-        let live = Arc::new(Mutex::new(LiveState::new()));
+        let live = Arc::new(Mutex::new(LiveState::new(VANTAGE)));
         let (events, mut rx) = broadcast::channel::<String>(16);
-        let infos = vec![TargetInfo::from_config(&target("1.1.1.1"))];
+        let infos = vec![TargetInfo::from_config(VANTAGE, &target("1.1.1.1"))];
         apply_writer_msg(
             &mut store,
             &mut enricher,
             &mut analyzer,
             &live,
             &events,
+            &None,
+            VANTAGE,
             &None,
             WriterMsg::Targets(infos.clone()),
         );
@@ -1081,12 +1245,14 @@ mod tests {
             &live,
             &events,
             &None,
+            VANTAGE,
+            &None,
             WriterMsg::Round(report("1.1.1.1", [1, 1, 1, 1], 12)),
         );
         rx.try_recv().expect("round");
 
         let mut restarted = Analyzer::new(3);
-        let live2 = Arc::new(Mutex::new(LiveState::new()));
+        let live2 = Arc::new(Mutex::new(LiveState::new(VANTAGE)));
         apply_writer_msg(
             &mut store,
             &mut enricher,
@@ -1094,10 +1260,12 @@ mod tests {
             &live2,
             &events,
             &None,
+            VANTAGE,
+            &None,
             WriterMsg::Targets(infos),
         );
         assert!(
-            restarted.has_state(&crate::live::identity("1.1.1.1", "icmp", 0)),
+            restarted.has_state(&crate::live::identity(VANTAGE, "1.1.1.1", "icmp", 0)),
             "the analyzer adopts the stored path as its reference"
         );
     }
@@ -1109,7 +1277,7 @@ mod tests {
         let mut store = Store::open_in_memory().unwrap();
         let mut enricher = Enricher::empty();
         let mut analyzer = Analyzer::new(3);
-        let live = Arc::new(Mutex::new(LiveState::new()));
+        let live = Arc::new(Mutex::new(LiveState::new(VANTAGE)));
         let (events, _rx) = broadcast::channel::<String>(4);
         let (ntx, nrx) = sync_channel(4);
         let notify = Some(ntx);
@@ -1121,7 +1289,9 @@ mod tests {
             &live,
             &events,
             &notify,
-            WriterMsg::Targets(vec![TargetInfo::from_config(&target("1.1.1.1"))]),
+            VANTAGE,
+            &None,
+            WriterMsg::Targets(vec![TargetInfo::from_config(VANTAGE, &target("1.1.1.1"))]),
         );
         for i in 0..3 {
             apply_writer_msg(
@@ -1131,6 +1301,8 @@ mod tests {
                 &live,
                 &events,
                 &notify,
+                VANTAGE,
+                &None,
                 WriterMsg::Round(blackout("1.1.1.1", [1, 1, 1, 1], i)),
             );
         }
@@ -1139,6 +1311,96 @@ mod tests {
         assert_eq!(notice.severity, crate::analyze::Severity::Critical);
         assert_eq!(notice.host, "1.1.1.1");
         assert!(notice.message.contains("not answered"));
+    }
+
+    /// Ingested satellite rounds are stored, pushed to the live ring
+    /// (creating the remote target), and broadcast - but never analyzed.
+    #[test]
+    fn writer_ingests_satellite_rounds_without_analyzing_them() {
+        let mut store = Store::open_in_memory().unwrap();
+        let mut enricher = Enricher::empty();
+        let mut analyzer = Analyzer::new(3);
+        let live = Arc::new(Mutex::new(LiveState::new(VANTAGE)));
+        let (events, mut rx) = broadcast::channel::<String>(16);
+        let infos = vec![TargetInfo::from_config(VANTAGE, &target("1.1.1.1"))];
+        apply_writer_msg(
+            &mut store,
+            &mut enricher,
+            &mut analyzer,
+            &live,
+            &events,
+            &None,
+            VANTAGE,
+            &None,
+            WriterMsg::Targets(infos),
+        );
+        rx.try_recv().expect("snapshot");
+
+        let item = crate::push::PushItem {
+            vantage: "sat".to_string(),
+            host: "1.1.1.1".to_string(),
+            protocol: "icmp".to_string(),
+            port: 0,
+            round: crate::live::LiveRound {
+                completed_at_ms: 1_700_000_000_000,
+                duration_ms: 30_000,
+                reason: "target_found".to_string(),
+                target_found: false,
+                probed_addr: "1.1.1.1".to_string(),
+                hops: vec![crate::live::LiveHop {
+                    ttl: 1,
+                    addr: Some("192.0.2.9".to_string()),
+                    rtt_us: Some(5_000),
+                    destination: false,
+                    reply: Some("time_exceeded".to_string()),
+                    hostname: None,
+                    asn: None,
+                    asn_org: None,
+                    city: None,
+                    country: None,
+                    latitude: None,
+                    longitude: None,
+                }],
+            },
+        };
+        apply_writer_msg(
+            &mut store,
+            &mut enricher,
+            &mut analyzer,
+            &live,
+            &events,
+            &None,
+            VANTAGE,
+            &None,
+            WriterMsg::Ingest(vec![item]),
+        );
+        let pushed = rx.try_recv().expect("ingested round is broadcast");
+        assert!(pushed.contains("\"type\":\"round\""), "{pushed}");
+        assert!(pushed.contains("sat|1.1.1.1|icmp|0"), "{pushed}");
+
+        // stored under the satellite identity, never analyzed (no
+        // unreachable event fires despite target_found=false)
+        assert_eq!(store.round_count().unwrap(), 1, "only the satellite round");
+        assert_eq!(
+            store
+                .recent_rounds("sat", "1.1.1.1", "icmp", 0, 5)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            store
+                .recent_events(10)
+                .unwrap()
+                .iter()
+                .all(|event| event.target_id.as_deref() != Some("sat|1.1.1.1|icmp|0")),
+            "ingested rounds produce no analysis"
+        );
+        let WsOut::Snapshot { targets, .. } = live.lock().unwrap().snapshot() else {
+            panic!("expected snapshot");
+        };
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[1].info.vantage, "sat");
     }
 
     #[test]

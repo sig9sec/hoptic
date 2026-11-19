@@ -27,9 +27,17 @@ export interface MapCallbacks {
   onHopClick: (ttl: number) => void;
 }
 
+/** One vantage's path for the overlay comparison. */
+export interface OverlayPath {
+  vantage: string;
+  rounds: Round[];
+}
+
 export interface MapHandle {
   el: HTMLElement;
   setPath: (targetId: string, rounds: Round[]) => void;
+  /** Other vantages' paths to the same host, drawn behind the primary. */
+  setOverlays: (paths: OverlayPath[]) => void;
   setVisible: (visible: boolean) => void;
   highlight: (ttl: number | null) => void;
   destroy: () => void;
@@ -90,12 +98,28 @@ export function createMap(callbacks: MapCallbacks): MapHandle {
   let lastTargetId: string | null = null;
   let located: LocatedHop[] = [];
   let segments: Segment[] = [];
+  let overlays: Array<{ vantage: string; color: [number, number, number]; segments: Segment[] }> = [];
   let pathPolyline: Array<[number, number]> = [];
   let pathLengths: number[] = [];
   let colorScaleMs = 1;
   let highlightTtl: number | null = null;
   let visible = false;
   let frame = 0;
+
+  /// Fixed palette for comparison vantages, so the same vantage keeps its
+  /// color while paths change.
+  const VANTAGE_COLORS: Array<[number, number, number]> = [
+    [86, 140, 245],
+    [245, 166, 35],
+    [120, 220, 232],
+    [186, 120, 232],
+    [140, 232, 60],
+  ];
+  const vantageColor = (name: string): [number, number, number] => {
+    let hash = 0;
+    for (const ch of name) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
+    return VANTAGE_COLORS[hash % VANTAGE_COLORS.length];
+  };
 
   const hopColor = (rttMs: number | null, suspect: boolean): [number, number, number] => {
     if (suspect || rttMs === null) return [110, 110, 122];
@@ -105,6 +129,31 @@ export function createMap(callbacks: MapCallbacks): MapHandle {
 
   const buildLayers = (timeMs: number): Layer[] => {
     const layers: Layer[] = [];
+    // Comparison vantages draw first, dimmed, behind the primary path.
+    overlays.forEach((overlay, index) => {
+      const arcs = overlay.segments.filter(
+        (s) => !s.spansUnknown && !s.from.suspect && !s.to.suspect && !colocated(s),
+      );
+      layers.push(
+        new ArcLayer<Segment>({
+          id: `overlay-${index}`,
+          data: arcs,
+          getSourcePosition: (s) => s.from.position,
+          getTargetPosition: (s) => s.to.position,
+          getSourceColor: [...overlay.color, 120],
+          getTargetColor: [...overlay.color, 120],
+          getWidth: 1.2,
+          widthUnits: "pixels",
+          pickable: true,
+          onHover: (info: PickingInfo<Segment>) =>
+            callbacks.onHover(
+              info.object ? `path from ${overlay.vantage}` : null,
+              info.x ?? 0,
+              info.y ?? 0,
+            ),
+        }) as Layer,
+      );
+    });
     if (located.length === 0) return layers;
 
     const arcs = segments.filter(
@@ -249,9 +298,19 @@ export function createMap(callbacks: MapCallbacks): MapHandle {
     if (visible && frame === 0) frame = requestAnimationFrame(tick);
   };
 
+  const setOverlays = (paths: OverlayPath[]) => {
+    overlays = paths.map((path) => ({
+      vantage: path.vantage,
+      color: vantageColor(path.vantage),
+      segments: segmentsOf(path.rounds).segments,
+    }));
+    render();
+  };
+
   return {
     el,
     setPath,
+    setOverlays,
     setVisible(next: boolean) {
       visible = next;
       if (visible) {
@@ -274,11 +333,20 @@ export function createMap(callbacks: MapCallbacks): MapHandle {
 
   // --- path computation ---
 
-  function computePath(rounds: Round[]) {
+  interface ComputedPath {
+    located: LocatedHop[];
+    segments: Segment[];
+    polyline: Array<[number, number]>;
+    lengths: number[];
+  }
+
+  function segmentsOf(rounds: Round[]): ComputedPath {
     const latest = rounds[rounds.length - 1];
-    located = [];
-    segments = [];
-    if (!latest) return;
+    const located: LocatedHop[] = [];
+    const segments: Segment[] = [];
+    const polyline: Array<[number, number]> = [];
+    const lengths: number[] = [];
+    if (!latest) return { located, segments, polyline, lengths };
 
     const placed = latest.hops.filter((hop) => hop.latitude !== null && hop.longitude !== null);
     const placedTtls = new Set(placed.map((hop) => hop.ttl));
@@ -308,9 +376,6 @@ export function createMap(callbacks: MapCallbacks): MapHandle {
       }
     }
 
-    const rtts = located.filter((h) => !h.suspect && h.rttMs !== null).map((h) => h.rttMs!);
-    colorScaleMs = Math.max(percentile(rtts, 0.95), 1);
-
     for (let i = 1; i < located.length; i += 1) {
       const from = located[i - 1];
       const to = located[i];
@@ -324,10 +389,25 @@ export function createMap(callbacks: MapCallbacks): MapHandle {
       });
     }
 
-    pathPolyline = located.map((h) => h.position);
-    pathLengths = [];
-    for (let i = 1; i < pathPolyline.length; i += 1) {
-      pathLengths.push(haversineKm(pathPolyline[i - 1], pathPolyline[i]));
+    for (const item of located) polyline.push(item.position);
+    for (let i = 1; i < polyline.length; i += 1) {
+      lengths.push(haversineKm(polyline[i - 1], polyline[i]));
+    }
+    return { located, segments, polyline, lengths };
+  }
+
+
+  function computePath(rounds: Round[]) {
+    const computed = segmentsOf(rounds);
+    located = computed.located;
+    segments = computed.segments;
+    pathPolyline = computed.polyline;
+    pathLengths = computed.lengths;
+    if (computed.located.length > 0) {
+      const rtts = computed.located
+        .filter((h) => !h.suspect && h.rttMs !== null)
+        .map((h) => h.rttMs!);
+      colorScaleMs = Math.max(percentile(rtts, 0.95), 1);
     }
   }
 
