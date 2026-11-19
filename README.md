@@ -107,5 +107,6 @@ upper bound, which is all a PMTU black hole reveals.
 - One vantage point cannot see the reverse path. Mid-path loss with clean
   hops below is reported as ICMP rate limiting, not as an outage.
 - The license is MIT OR Apache-2.0. Map data: (c) MapLibre demotiles
-  (BSD-3), Natural Earth (public domain); flags: flag-icons (MIT);
-  databases: MaxMind GeoLite2 (their EULA).
+  (BSD-3), Natural Earth (public domain); flags: flag-icons (MIT); IXP
+  data: PeeringDB (their API terms); databases: MaxMind GeoLite2
+  (their EULA).
