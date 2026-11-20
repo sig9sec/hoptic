@@ -111,6 +111,13 @@ recent past.
   the machine's own DNS view.
 - Enrichment results are cached by IP (TTL ~1 day) and snapshotted into stored
   hop rows, so history stays stable even when the geo database changes later.
+- Internet exchange membership comes from PeeringDB: the exchange LAN
+  prefixes and names are downloaded anonymously at startup (weekly
+  refresh, no key), and a hop inside a LAN prefix is labeled with the
+  exchange in the geo tooltip and on the map. The API throttles large
+  anonymous responses to about one per hour, so a failed or impolite
+  refresh can leave the labels off until the next hoptic start; nothing
+  else depends on it.
 
 ### Storage (SQLite, WAL mode)
 
@@ -409,6 +416,16 @@ Each milestone ends with something runnable and manually verifiable.
 - RIPE Atlas integration for external vantage points.
 - Path MTU detection (tracepath-style). (done in 2026-11: probe view and
   `hoptic mtu`)
+
+### M6 - multi-vantage and enrichment round
+- Multi-vantage push model (satellites forward rounds to a central
+  instance), schema squashed to a single definition at version 3,
+  PeeringDB IXP enrichment.
+- Status (2026-11-20): done. See the Architecture and Enrichment sections
+  for how each works. The development database was deleted before this
+  release; a database is created from the single schema or rejected with
+  instructions, and real migrations return only with the first schema
+  change after a public release.
 
 ## Risks and honest caveats
 

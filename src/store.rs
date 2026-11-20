@@ -981,6 +981,14 @@ mod tests {
         }
     }
 
+    fn enrichment_with_ix(asn: Option<u32>, ix: &str) -> HopEnrichment {
+        HopEnrichment {
+            asn,
+            ix: Some(ix.to_string()),
+            ..HopEnrichment::default()
+        }
+    }
+
     fn completed(
         at_ms: i64,
         hops: Vec<HopSample>,
@@ -1256,7 +1264,7 @@ mod tests {
                             hostname: Some("gw".to_string()),
                             ..HopEnrichment::default()
                         },
-                        enrichment(Some(13335)),
+                        enrichment_with_ix(Some(13335), "DE-CIX Frankfurt"),
                         enrichment(None),
                     ],
                 ))
@@ -1277,6 +1285,7 @@ mod tests {
         assert!(rounds[0].target_found);
         assert_eq!(rounds[0].hops[0].hostname.as_deref(), Some("gw"));
         assert_eq!(rounds[0].hops[1].asn, Some(13335));
+        assert_eq!(rounds[0].hops[1].ix.as_deref(), Some("DE-CIX Frankfurt"));
         assert_eq!(
             rounds[0].hops[2].addr, None,
             "timeout survives the round trip"
