@@ -189,7 +189,10 @@ recent past.
 
 The UI is served from the same binary (loopback only, default
 `127.0.0.1:7700`, configured by `[web] listen`; the address must be
-loopback because the UI has no authentication).
+loopback because the UI has no authentication). Satellite rounds arrive
+on a second listener (`[receive] listen`) that serves a single route, so
+nothing but that token-checked route is ever reachable from another
+machine.
 
 - `GET /` and any static path - the embedded Vite build (rust-embed). In
   debug builds the files are read from `frontend/dist` at runtime, so UI
@@ -206,6 +209,8 @@ loopback because the UI has no authentication).
 - `GET /metrics` - Prometheus exposition (round counters, destination
   reachability and RTT quantiles per target, event counters, process
   memory). Unconditional: it is loopback-bound like the rest of the UI.
+- `POST /api/ingest` - satellite rounds, bearer-token checked. Lives on
+  the separate ingest listener (`[receive] listen`) and nowhere else.
 - `GET /basemap/world.pmtiles` - the embedded basemap, with 206 range
   replies.
 - `GET /ws` - WebSocket. Messages are JSON, tagged with `type`:
@@ -426,6 +431,8 @@ Each milestone ends with something runnable and manually verifiable.
   release; a database is created from the single schema or rejected with
   instructions, and real migrations return only with the first schema
   change after a public release.
+- Follow-up (2026-12-18): satellite ingest moved to its own listener
+  (`[receive] listen`), so the UI never leaves loopback; see Web API.
 
 ## Risks and honest caveats
 

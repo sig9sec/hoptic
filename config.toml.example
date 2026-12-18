@@ -50,16 +50,17 @@
 
 # Push this instance's rounds to a central hoptic (satellite side).
 # [push]
-# url = "http://central-host:7700"
+# url = "http://central-host:7701"
 # token = "shared-secret"
 
-# Accept rounds from satellite hoptics (central side). Receiving requires
-# a token and allows binding the web UI beyond loopback, because the
-# satellites have to reach this instance. Use a reverse proxy or a VPN
-# for TLS; the token travels as a bearer header over whatever transport
-# wraps the URL. Changing push/receive needs a restart.
+# Accept rounds from satellites (central side). `listen` is a second
+# listener, separate from the web UI, that answers one route only:
+# /api/ingest, behind the token. The UI itself never leaves loopback. The
+# token travels as a plain HTTP header, so put WireGuard or a reverse
+# proxy in front. Changing push/receive needs a restart.
 # [receive]
 # enabled = true
+# listen = "0.0.0.0:7701"
 # token = "shared-secret"
 
 # Defaults for every target. A target can override any of these.

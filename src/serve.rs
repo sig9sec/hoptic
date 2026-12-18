@@ -114,12 +114,15 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
         events.clone(),
         Arc::new(Mutex::new(read_store)),
         Arc::new((config.city_db(), config.asn_db())),
-        if config.receive.is_some() {
-            Some(writer_tx.clone())
-        } else {
-            None
-        },
-        config.receive.as_ref().map(|receive| receive.token.clone()),
+        config.receive.clone().map(|receive| {
+            (
+                receive.listen,
+                crate::web::IngestState {
+                    writer: writer_tx.clone(),
+                    token: receive.token,
+                },
+            )
+        }),
     )?;
 
     let tx = writer_tx;
@@ -191,44 +194,67 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
     result
 }
 
-/// Start the axum server on its own tokio runtime. The probe and writer
+/// Start the web listeners on their own tokio runtime. The probe and writer
 /// threads stay plain OS threads; only the web layer is async.
+///
+/// The UI and the ingest endpoint are separate listeners on purpose. The UI
+/// has no authentication and never leaves loopback; the ingest listener is
+/// the only part a satellite can reach, and answers nothing but
+/// `/api/ingest` behind the token.
 #[allow(clippy::too_many_arguments)]
 fn spawn_web(
-    listen: &std::net::SocketAddr,
+    ui: &std::net::SocketAddr,
     live: Arc<Mutex<LiveState>>,
     events: broadcast::Sender<String>,
     read: Arc<Mutex<Store>>,
     geo: Arc<(std::path::PathBuf, std::path::PathBuf)>,
-    writer: Option<SyncSender<WriterMsg>>,
-    receive_token: Option<String>,
+    ingest: Option<(std::net::SocketAddr, crate::web::IngestState)>,
 ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
         .build()
         .context("start the web runtime")?;
-    let listener = runtime
-        .block_on(async { tokio::net::TcpListener::bind(listen).await })
-        .with_context(|| format!("bind {listen} for the web UI"))?;
+    let bind = |addr: &std::net::SocketAddr, what: &str| {
+        runtime
+            .block_on(async { tokio::net::TcpListener::bind(addr).await })
+            .with_context(|| format!("bind {addr} for {what}"))
+    };
+    let ui_listener = bind(ui, "the web UI")?;
+    let ingest = match ingest {
+        Some((addr, state)) => {
+            let listener = bind(&addr, "satellite ingest")?;
+            tracing::info!(addr = %addr, "ingest listening");
+            Some((listener, crate::web::ingest_router(state)))
+        }
+        None => None,
+    };
     let app = crate::web::router(crate::web::AppState {
         live,
         events,
         read,
         geo,
         ad_hoc: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        writer,
-        receive_token,
     });
     let server = runtime.spawn(async move {
-        if let Err(err) = axum::serve(listener, app).await {
-            tracing::error!("web UI stopped: {err}");
-        }
+        let ui = async {
+            if let Err(err) = axum::serve(ui_listener, app).await {
+                tracing::error!("web UI stopped: {err}");
+            }
+        };
+        let ingest = async {
+            if let Some((listener, app)) = ingest
+                && let Err(err) = axum::serve(listener, app).await
+            {
+                tracing::error!("ingest listener stopped: {err}");
+            }
+        };
+        tokio::join!(ui, ingest);
     });
     // The runtime has to outlive this function; it only stops with the
     // process. The server task is aborted explicitly at shutdown.
     std::mem::forget(runtime);
-    tracing::info!(url = %format!("http://{listen}"), "web interface listening");
+    tracing::info!(url = %format!("http://{ui}"), "web interface listening");
     Ok(server)
 }
 
@@ -1427,5 +1453,89 @@ mod tests {
         let (stop, start) = partition_targets(&running, &wanted);
         assert!(stop.is_empty());
         assert_eq!(start, vec![&other]);
+    }
+
+    /// A loopback port that is free right now.
+    fn spare_port() -> std::net::SocketAddr {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+    }
+
+    /// One plain HTTP request over a real socket; returns the status code.
+    fn status(port: u16, method: &str, path: &str, token: Option<&str>, body: &str) -> u16 {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let authorization =
+            token.map_or(String::new(), |t| format!("authorization: Bearer {t}\r\n"));
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\
+             content-type: application/json\r\n{authorization}content-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .unwrap_or_else(|| panic!("not an HTTP response: {response}"))
+    }
+
+    /// The two listeners are separate doors, checked over real sockets:
+    /// the UI port never answers ingest, the ingest port answers nothing
+    /// else, and only the token opens it.
+    #[test]
+    fn the_ui_and_ingest_listeners_serve_only_their_own_routes() {
+        let ui = spare_port();
+        let ingest = spare_port();
+        let (tx, rx) = mpsc::sync_channel(4);
+        let server = spawn_web(
+            &ui,
+            Arc::new(Mutex::new(LiveState::new(VANTAGE))),
+            broadcast::channel(8).0,
+            Arc::new(Mutex::new(Store::open_in_memory().unwrap())),
+            Arc::new((std::path::PathBuf::new(), std::path::PathBuf::new())),
+            Some((
+                ingest,
+                crate::web::IngestState {
+                    writer: tx,
+                    token: "secret".to_string(),
+                },
+            )),
+        )
+        .unwrap();
+        let body = r#"{"vantage":"sat","rounds":[]}"#;
+
+        // the UI port: the UI answers, and ingest does not exist there
+        assert_eq!(status(ui.port(), "GET", "/api/targets", None, ""), 200);
+        assert_eq!(
+            status(ui.port(), "POST", "/api/ingest", Some("secret"), body),
+            404
+        );
+
+        // the ingest port: nothing but a token-checked ingest
+        for (method, path) in [("GET", "/"), ("GET", "/metrics"), ("POST", "/api/probe")] {
+            assert_eq!(
+                status(ingest.port(), method, path, None, body),
+                404,
+                "{method} {path}"
+            );
+        }
+        assert_eq!(
+            status(ingest.port(), "POST", "/api/ingest", None, body),
+            401
+        );
+        assert_eq!(
+            status(ingest.port(), "POST", "/api/ingest", Some("secret"), body),
+            200
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WriterMsg::Ingest(items)) if items.is_empty()
+        ));
+        server.abort();
     }
 }

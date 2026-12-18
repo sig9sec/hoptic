@@ -63,13 +63,14 @@ and whether an outage is on your side or the target's.
   stored rounds - enrichment already applied - to the central instance.
   Delivery is best-effort with a bounded backlog, so a central outage
   does not gap its database.
-- The **central** instance sets `[receive] enabled` and `token`, which
-  also allows binding beyond loopback (satellites must reach it; put a
-  reverse proxy or WireGuard in front for TLS). Ingested rounds are
-  stored and shown like local ones - table, heatmap, map, replay,
-  charts, metrics - and the map overlays every vantage's current path
-  for the selected host. Analysis stays on the satellite: events fire
-  where the target is configured.
+- The **central** instance sets `[receive] enabled`, `listen` and `token`.
+  That is a second listener which answers one route only, `/api/ingest`,
+  behind the token; the web UI itself never leaves loopback. The token
+  travels in a plain HTTP header, so put WireGuard or a reverse proxy in
+  front. Ingested rounds are stored and shown like local ones - table,
+  heatmap, map, replay, charts, metrics - and the map overlays every
+  vantage's current path for the selected host. Analysis stays on the
+  satellite: events fire where the target is configured.
 
 ## Notifications
 

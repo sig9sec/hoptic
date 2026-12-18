@@ -49,10 +49,12 @@ pub struct PushConfig {
 }
 
 /// Central side of multi-vantage: accepting rounds from satellites.
-/// Receiving requires a token and lifts the loopback-only web binding,
-/// because a satellite on another machine has to reach this one.
+/// `listen` is a listener of its own, separate from the UI, that answers
+/// nothing but `/api/ingest` behind `token`. That is what lets it bind
+/// beyond loopback while the unauthenticated UI never does.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ReceiveConfig {
+    pub listen: SocketAddr,
     pub token: String,
 }
 
@@ -222,28 +224,29 @@ pub fn parse(text: &str) -> anyhow::Result<Config> {
         );
     }
     let listen = match file.web.as_ref().and_then(|web| web.listen.as_deref()) {
-        Some(raw) => parse_listen(raw)?,
-        None => parse_listen(DEFAULT_WEB_LISTEN)?,
+        Some(raw) => parse_listen(raw, "web.listen")?,
+        None => parse_listen(DEFAULT_WEB_LISTEN, "web.listen")?,
     };
     let receive = match file.receive {
-        Some(receive) => {
-            if receive.enabled {
-                let token = require_nonempty(receive.token.trim(), "receive.token")?;
-                Some(ReceiveConfig { token })
-            } else {
-                None
-            }
+        Some(receive) if receive.enabled => {
+            let listen = match receive.listen.as_deref() {
+                Some(raw) => parse_listen(raw, "receive.listen")?,
+                None => anyhow::bail!(
+                    "receive.listen is required when receiving; it is the address \
+                     satellites post their rounds to, like \"0.0.0.0:7701\""
+                ),
+            };
+            let token = require_nonempty(receive.token.trim(), "receive.token")?;
+            Some(ReceiveConfig { listen, token })
         }
-        None => None,
+        _ => None,
     };
-    // The UI is unauthenticated, so loopback-only is the rule - unless
-    // this instance receives pushes from satellites on other machines,
-    // which is the one reason to bind wider. A token is required then.
-    if receive.is_none() && !listen.ip().is_loopback() {
+    // The UI is unauthenticated, so it never leaves loopback. Satellites
+    // reach the separate ingest listener instead, behind its token.
+    if !listen.ip().is_loopback() {
         anyhow::bail!(
-            "web.listen {} is not a loopback address and the UI has no authentication; \
-             set [receive] enabled with a token to accept remote satellites",
-            listen
+            "web.listen {listen} is not a loopback address and the UI has no authentication; \
+             satellites belong on [receive] listen, which serves only /api/ingest"
         );
     }
     Ok(Config {
@@ -286,9 +289,9 @@ pub fn parse(text: &str) -> anyhow::Result<Config> {
     })
 }
 
-fn parse_listen(raw: &str) -> anyhow::Result<SocketAddr> {
+fn parse_listen(raw: &str, field: &str) -> anyhow::Result<SocketAddr> {
     SocketAddr::from_str(raw.trim()).map_err(|_| {
-        anyhow!("web.listen {raw} is not an ip:port address like \"{DEFAULT_WEB_LISTEN}\"")
+        anyhow!("{field} {raw} is not an ip:port address like \"{DEFAULT_WEB_LISTEN}\"")
     })
 }
 
@@ -537,6 +540,7 @@ struct FilePush {
 #[serde(deny_unknown_fields)]
 struct FileReceive {
     enabled: bool,
+    listen: Option<String>,
     token: String,
 }
 
@@ -785,8 +789,8 @@ mod tests {
     }
 
     #[test]
-    fn receiving_requires_a_token_and_widens_the_allowed_binding() {
-        // loopback without receiving: fine as always
+    fn the_ui_never_leaves_loopback_and_receiving_needs_its_own_listener() {
+        // loopback: fine as always
         assert!(
             parse(
                 r#"
@@ -797,48 +801,47 @@ mod tests {
             .is_ok()
         );
 
-        // wider binding without receiving: rejected
-        assert!(
-            parse(
-                r#"
-            [web]
-            listen = "0.0.0.0:7700"
-            [[targets]]
-            host = "1.1.1.1"
-            "#
-            )
-            .is_err()
-        );
+        // a wider UI binding is rejected whether or not this instance receives
+        for extra in [
+            "",
+            "[receive]\nenabled = true\nlisten = \"0.0.0.0:7701\"\ntoken = \"secret\"\n",
+        ] {
+            let text = format!(
+                "[web]\nlisten = \"0.0.0.0:7700\"\n{extra}[[targets]]\nhost = \"1.1.1.1\"\n"
+            );
+            let err = parse(&text).unwrap_err();
+            assert!(err.to_string().contains("loopback"), "{err:#}");
+        }
 
-        // wider binding with receiving enabled and a token: allowed
+        // receiving on its own listener: the ingest address is kept
         let config = parse(
             r#"
-            [web]
-            listen = "0.0.0.0:7700"
             [receive]
             enabled = true
+            listen = "0.0.0.0:7701"
             token = "satellite-secret"
             [[targets]]
             host = "1.1.1.1"
             "#,
         )
         .unwrap();
-        assert!(config.receive.is_some());
+        let receive = config.receive.as_ref().expect("receiving is configured");
+        assert_eq!(receive.listen.to_string(), "0.0.0.0:7701");
+        assert!(
+            config.web.listen.ip().is_loopback(),
+            "the UI stays on loopback"
+        );
         let rendered = format!("{config:?}");
         assert!(!rendered.contains("satellite-secret"), "{rendered}");
 
-        // enabled without a token: rejected
-        assert!(
-            parse(
-                r#"
-            [receive]
-            enabled = true
-            [[targets]]
-            host = "1.1.1.1"
-            "#
-            )
-            .is_err()
-        );
+        // enabled without a listener or without a token: rejected
+        for section in [
+            "[receive]\nenabled = true\n",
+            "[receive]\nenabled = true\ntoken = \"secret\"\n",
+        ] {
+            let text = format!("{section}[[targets]]\nhost = \"1.1.1.1\"\n");
+            assert!(parse(&text).is_err(), "{section}");
+        }
     }
 
     #[test]

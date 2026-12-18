@@ -1,5 +1,6 @@
 //! Web UI: axum on a loopback port, static assets embedded at build time,
-//! and a WebSocket that pushes every stored round.
+//! and a WebSocket that pushes every stored round. Satellite rounds arrive
+//! on a second listener that answers one route; see `ingest_router`.
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicUsize;
@@ -34,11 +35,15 @@ pub struct AppState {
     pub read: Arc<Mutex<crate::store::Store>>,
     pub geo: Arc<(PathBuf, PathBuf)>,
     pub ad_hoc: Arc<AtomicUsize>,
-    /// The writer channel, for ingesting satellite rounds. `None` when
-    /// this instance does not receive pushes.
-    pub writer: Option<std::sync::mpsc::SyncSender<crate::serve::WriterMsg>>,
-    /// Required bearer token for /api/ingest.
-    pub receive_token: Option<String>,
+}
+
+/// State of the ingest listener: the only listener a satellite can reach.
+/// It holds the writer channel that satellite rounds queue on and the token
+/// every request has to present.
+#[derive(Clone)]
+pub struct IngestState {
+    pub writer: std::sync::mpsc::SyncSender<crate::serve::WriterMsg>,
+    pub token: String,
 }
 
 #[derive(RustEmbed)]
@@ -61,11 +66,20 @@ pub fn router(state: AppState) -> Router {
         .route("/api/hopseries", get(api_hopseries))
         .route("/api/probe", post(api_probe))
         .route("/api/mtu", post(api_mtu))
-        .route("/api/ingest", post(api_ingest))
         .route("/metrics", get(metrics))
         .route("/basemap/world.pmtiles", get(basemap))
         .route("/ws", get(ws_upgrade))
         .fallback(static_file)
+        .with_state(state)
+}
+
+/// The ingest listener serves this route and nothing else. Keeping it apart
+/// from `router` is what lets it bind beyond loopback: the UI has no
+/// authentication, so it must never share a listener with anything a
+/// remote machine can reach.
+pub fn ingest_router(state: IngestState) -> Router {
+    Router::new()
+        .route("/api/ingest", post(api_ingest))
         .with_state(state)
 }
 
@@ -366,15 +380,11 @@ struct IngestRound {
 /// them. `try_send` gives natural backpressure: a busy writer answers 503
 /// and the satellite retries with its backlog intact.
 async fn api_ingest(
-    State(state): State<AppState>,
+    State(state): State<IngestState>,
     headers: axum::http::HeaderMap,
     Json(body): Json<IngestBody>,
 ) -> Response {
-    let (Some(token), Some(writer)) = (state.receive_token.as_deref(), state.writer.as_ref())
-    else {
-        return (StatusCode::NOT_FOUND, "not receiving").into_response();
-    };
-    if !bearer_matches(&headers, token) {
+    if !bearer_matches(&headers, &state.token) {
         return (StatusCode::UNAUTHORIZED, "bad token").into_response();
     }
     let vantage = body.vantage.trim();
@@ -396,7 +406,10 @@ async fn api_ingest(
         })
         .collect();
     let count = items.len();
-    match writer.try_send(crate::serve::WriterMsg::Ingest(items)) {
+    match state
+        .writer
+        .try_send(crate::serve::WriterMsg::Ingest(items))
+    {
         Ok(()) => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "application/json")],
@@ -631,29 +644,19 @@ mod tests {
             read: Arc::new(Mutex::new(crate::store::Store::open_in_memory().unwrap())),
             geo: Arc::new((PathBuf::new(), PathBuf::new())),
             ad_hoc: Arc::new(AtomicUsize::new(0)),
-            writer: None,
-            receive_token: None,
         };
         let router = router(state.clone());
         (state, router)
     }
 
-    /// A receiving instance: token-checked, writer wired.
-    fn receiving(
-        token: &str,
-    ) -> (
-        AppState,
-        Router,
-        std::sync::mpsc::Receiver<crate::serve::WriterMsg>,
-    ) {
+    /// The ingest listener: token-checked, writer wired.
+    fn receiving(token: &str) -> (Router, std::sync::mpsc::Receiver<crate::serve::WriterMsg>) {
         let (tx, rx) = std::sync::mpsc::sync_channel(4);
-        let state = AppState {
-            receive_token: Some(token.to_string()),
-            writer: Some(tx),
-            ..state().0
-        };
-        let router = router(state.clone());
-        (state, router, rx)
+        let router = ingest_router(IngestState {
+            writer: tx,
+            token: token.to_string(),
+        });
+        (router, rx)
     }
 
     fn info(host: &str) -> TargetInfo {
@@ -1054,28 +1057,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn api_ingest_requires_a_token_and_a_receiving_instance() {
-        let body = serde_json::json!({
-            "vantage": "sat",
-            "rounds": []
-        })
-        .to_string();
-        // not receiving: 404
+    async fn the_ui_listener_never_serves_ingest() {
         let response = app()
             .oneshot(
                 Request::builder()
                     .method("POST")
                     .uri("/api/ingest")
                     .header("content-type", "application/json")
-                    .body(Body::from(body.clone()))
+                    .body(Body::from(r#"{"vantage":"sat","rounds":[]}"#))
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
 
-        // receiving but wrong token: 401
-        let (_, router, rx) = receiving("secret");
+    #[tokio::test]
+    async fn the_ingest_listener_serves_nothing_but_ingest() {
+        let (router, _rx) = receiving("secret");
+        for (method, uri) in [
+            ("GET", "/"),
+            ("GET", "/api/targets"),
+            ("GET", "/metrics"),
+            ("POST", "/api/probe"),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn api_ingest_requires_the_token_and_queues_rounds() {
+        let (router, rx) = receiving("secret");
+
+        // wrong token: 401
         let response = router
             .clone()
             .oneshot(
@@ -1083,7 +1108,9 @@ mod tests {
                     .method("POST")
                     .uri("/api/ingest")
                     .header("content-type", "application/json")
-                    .body(Body::from(body.clone()))
+                    .body(Body::from(
+                        serde_json::json!({ "vantage": "sat", "rounds": [] }).to_string(),
+                    ))
                     .unwrap(),
             )
             .await
@@ -1129,7 +1156,7 @@ mod tests {
 
     #[tokio::test]
     async fn api_ingest_rejects_an_invalid_vantage() {
-        let (_, router, _rx) = receiving("secret");
+        let (router, _rx) = receiving("secret");
         let response = router
             .oneshot(
                 Request::builder()
