@@ -9,7 +9,7 @@ import type { MapHandle } from "./map";
 import { compare, comparisonText } from "./compare";
 import { ClientTarget, connect, store } from "./state";
 import { renderTable } from "./table";
-import { Round } from "./types";
+import { Round, CapacityResult } from "./types";
 
 const targetList = document.getElementById("target-list") as HTMLElement;
 const targetHeader = document.getElementById("target-header") as HTMLElement;
@@ -32,6 +32,8 @@ const probeRun = document.getElementById("probe-run") as HTMLButtonElement;
 const probeMtu = document.getElementById("probe-mtu") as HTMLButtonElement;
 const probeStatus = document.getElementById("probe-status") as HTMLElement;
 const probeTable = document.getElementById("probe-table") as HTMLElement;
+const capacityRun = document.getElementById("capacity-run") as HTMLButtonElement;
+const capacityResult = document.getElementById("capacity-result") as HTMLElement;
 const replayToggle = document.getElementById("replay-toggle") as HTMLInputElement;
 const replaySlider = document.getElementById("replay-slider") as HTMLInputElement;
 const replayLabel = document.getElementById("replay-label") as HTMLElement;
@@ -97,6 +99,7 @@ async function switchView(next: View): Promise<void> {
       map.setOverlays(
         others.map((other) => ({ vantage: other.vantage, rounds: other.rounds })),
       );
+      map.setCapacity(capacityBadgeFor(target));
     }
   } else {
     mapHandle?.setVisible(false);
@@ -106,6 +109,8 @@ async function switchView(next: View): Promise<void> {
   }
   if (view === "probe") {
     renderProbe();
+    void loadCapacityHistory();
+    renderCapacity();
   }
   if (view === "charts") {
     const target = store.selectedTarget();
@@ -269,9 +274,13 @@ function renderMain(): void {
     mapHandle.setOverlays(
       others.map((other) => ({ vantage: other.vantage, rounds: other.rounds })),
     );
+    mapHandle.setCapacity(capacityBadgeFor(target));
   }
   if (view === "events") renderFeed(eventFeed, eventsFilter.checked);
-  if (view === "probe") renderProbe();
+  if (view === "probe") {
+    renderProbe();
+    renderCapacity();
+  }
   if (view === "charts" && chartsHandle) chartsHandle.refresh(target.id);
   void renderStrip(routeStrip, target.id, jumpReplayTo);
 }
@@ -422,6 +431,158 @@ function empty(text: string): HTMLElement {
   p.textContent = text;
   return p;
 }
+
+// --- line capacity ---
+
+let capacityHistoryLoaded = false;
+
+async function loadCapacityHistory(): Promise<void> {
+  if (capacityHistoryLoaded) return;
+  capacityHistoryLoaded = true;
+  try {
+    const response = await fetch("/api/capacity");
+    if (!response.ok) return;
+    const body = (await response.json()) as { runs: CapacityResult[] };
+    store.capacity = body.runs;
+    renderCapacity();
+  } catch {
+    capacityHistoryLoaded = false;
+  }
+}
+
+async function runCapacity(): Promise<void> {
+  if (store.capacityRunning) return;
+  const host = probeHost.value.trim();
+  store.capacityRunning = true;
+  store.capacityError = null;
+  renderCapacity();
+  // The result arrives on the WebSocket; a run that never reports must
+  // not leave the button disabled forever.
+  window.setTimeout(() => {
+    if (store.capacityRunning) {
+      store.applyCapacity(null, "no result arrived");
+    }
+  }, 60_000);
+  try {
+    const response = await fetch("/api/capacity", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(host ? { host } : {}),
+    });
+    if (!response.ok) store.applyCapacity(null, await response.text());
+  } catch {
+    store.applyCapacity(null, "could not reach hoptic");
+  }
+  renderCapacity();
+}
+
+function renderCapacity(): void {
+  capacityRun.disabled = store.capacityRunning;
+  capacityRun.textContent = store.capacityRunning ? "measuring ..." : "line capacity";
+  const parts: HTMLElement[] = [];
+  if (store.capacityRunning) {
+    const status = document.createElement("p");
+    status.className = "legend";
+    status.textContent =
+      "measuring for about 25 s: 4 s idle, then 10 s of download and 10 s of upload. The line is saturated meanwhile, so everything else on it is slower.";
+    parts.push(status);
+  }
+  if (store.capacityError) {
+    const error = document.createElement("p");
+    error.className = "capacity-error";
+    error.textContent = `capacity test failed: ${store.capacityError}`;
+    parts.push(error);
+  }
+  const latest = store.capacity.at(-1);
+  if (latest && !store.capacityRunning) parts.push(renderCapacityResult(latest));
+  capacityResult.hidden = parts.length === 0;
+  capacityResult.replaceChildren(...parts);
+}
+
+function renderCapacityResult(latest: CapacityResult): HTMLElement {
+  const box = document.createElement("div");
+  const when = secondsAgo(latest.at_ms);
+  const title = document.createElement("p");
+  title.textContent = `Line capacity via ${latest.server}, ${
+    when === "0s" ? "just now" : `${when} ago`
+  }: ${rate(latest.download_bps)} down, ${rate(latest.upload_bps)} up.`;
+  const latency = document.createElement("p");
+  latency.textContent = latencyText(latest);
+  box.append(title, latency);
+  const chart = capacityChart(store.capacity);
+  if (chart) box.append(chart);
+  return box;
+}
+
+function latencyText(run: CapacityResult): string {
+  if (run.idle_rtt_us === null || !run.probe_host) {
+    return "Latency under load was not measured: the probe destination did not answer.";
+  }
+  const parts = [`Latency to ${run.probe_host}: ${ms(run.idle_rtt_us)} idle`];
+  let worst = 0;
+  if (run.download_rtt_us !== null) {
+    parts.push(`${ms(run.download_rtt_us)} under download`);
+    worst = Math.max(worst, run.download_rtt_us - run.idle_rtt_us);
+  }
+  if (run.upload_rtt_us !== null) {
+    parts.push(`${ms(run.upload_rtt_us)} under upload`);
+    worst = Math.max(worst, run.upload_rtt_us - run.idle_rtt_us);
+  }
+  return `${parts.join(", ")}. Rise under load: ${ms(worst)}.`;
+}
+
+/** Down and up capacity over time: one line each, for the runs on record. */
+function capacityChart(runs: CapacityResult[]): SVGSVGElement | null {
+  if (runs.length < 2) return null;
+  const width = 480;
+  const height = 64;
+  const pad = 4;
+  const max = Math.max(...runs.map((run) => Math.max(run.download_bps, run.upload_bps)), 1);
+  const x = (index: number) => pad + (index / (runs.length - 1)) * (width - 2 * pad);
+  const y = (bps: number) => height - pad - (bps / max) * (height - 2 * pad);
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  svg.setAttribute("class", "capacity-chart");
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", "down and up capacity over time");
+  const series: Array<[number[], string]> = [
+    [runs.map((run) => run.download_bps), "var(--accent)"],
+    [runs.map((run) => run.upload_bps), "var(--blue)"],
+  ];
+  for (const [values, color] of series) {
+    const line = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
+    line.setAttribute(
+      "points",
+      values.map((value, index) => `${x(index)},${y(value)}`).join(" "),
+    );
+    line.style.fill = "none";
+    line.style.stroke = color;
+    line.style.strokeWidth = "1.5";
+    svg.append(line);
+  }
+  return svg;
+}
+
+/** The latest line capacity for the map node of the vantage that measured it. */
+function capacityBadgeFor(target: ClientTarget): string | null {
+  const latest = store.capacity.at(-1);
+  if (!latest || latest.vantage !== target.vantage) return null;
+  return `${rate(latest.download_bps)} down / ${rate(latest.upload_bps)} up`;
+}
+
+function rate(bps: number): string {
+  return bps >= 1e9
+    ? `${(bps / 1e9).toFixed(2)} Gbit/s`
+    : `${(bps / 1e6).toFixed(1)} Mbit/s`;
+}
+
+function ms(microseconds: number): string {
+  return `${(microseconds / 1000).toFixed(1)} ms`;
+}
+
+capacityRun.addEventListener("click", () => {
+  void runCapacity();
+});
 
 for (const button of viewSwitch.querySelectorAll("button")) {
   button.addEventListener("click", () => {

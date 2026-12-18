@@ -1,7 +1,14 @@
 // Client state: the rounds received from the server, plus one WebSocket
 // connection that keeps them current.
 
-import { RING_ROUNDS, EventInfo, Round, ServerMessage, SnapshotTarget } from "./types";
+import {
+  RING_ROUNDS,
+  CapacityResult,
+  EventInfo,
+  Round,
+  ServerMessage,
+  SnapshotTarget,
+} from "./types";
 
 export type ClientTarget = SnapshotTarget;
 
@@ -22,6 +29,10 @@ class Store {
   targets: ClientTarget[] = [];
   events: EventInfo[] = [];
   probes = new Map<string, RunningProbe>();
+  /** Line capacity tests of this vantage, oldest first. */
+  capacity: CapacityResult[] = [];
+  capacityRunning = false;
+  capacityError: string | null = null;
   selected: string | null = null;
   connection: Connection = "connecting";
   localVantage = "";
@@ -50,6 +61,16 @@ class Store {
     this.localVantage = localVantage;
     if (!stillThere) {
       this.selected = targets[0]?.id ?? null;
+    }
+    this.emit();
+  }
+
+  applyCapacity(result: CapacityResult | null, error?: string | null): void {
+    this.capacityRunning = false;
+    this.capacityError = error ?? null;
+    if (result) {
+      this.capacity.push(result);
+      if (this.capacity.length > 200) this.capacity.shift();
     }
     this.emit();
   }
@@ -168,6 +189,8 @@ export function connect(): void {
       store.applyProbeRound(message.probe_id, message.round);
     } else if (message.type === "probe_done") {
       store.applyProbeDone(message.probe_id, message.error);
+    } else if (message.type === "capacity") {
+      store.applyCapacity(message.result, message.error);
     }
   };
 }

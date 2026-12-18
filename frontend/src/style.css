@@ -148,6 +148,31 @@ body {
   color: var(--red);
 }
 
+/* line capacity result in the probe view */
+
+.capacity-result {
+  margin: 0 0 18px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-2);
+  font-size: 13px;
+}
+
+.capacity-result p {
+  margin: 0 0 6px;
+}
+
+.capacity-result p.capacity-error {
+  color: var(--red);
+}
+
+.capacity-chart {
+  display: block;
+  width: 100%;
+  height: 64px;
+}
+
 /* view switcher */
 
 #view-switch {

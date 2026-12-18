@@ -115,6 +115,30 @@ both on every push, audits the Rust and npm dependencies, and builds the
 release binary with the UI embedded as an artifact. The artifact arrives
 without its file capability, so run `setcap` on it before starting it.
 
+## Line capacity
+
+The **line capacity** button in the probe view loads your line for about
+half a minute and reports two things: the throughput down and up, and how
+far the latency to a destination rises while the line is loaded. That rise
+is the bufferbloat number. A line can be fast and still feel slow when an
+upload fills the router's queue.
+
+- The test server is Cloudflare's public speed endpoints, which need no
+  account. Four parallel streams run for ten seconds in each direction.
+- Meanwhile a one-second traceroute measures the latency to the host in the
+  probe form, or to the first configured target when the form is empty. The
+  result shows the idle latency, the latency under download and under
+  upload, and the rise.
+- Results are kept per vantage: the latest one is written on the map at
+  the start of that vantage's path, and the probe view charts the runs so
+  far.
+- The analyzer is paused for the duration, because the latency rise is the
+  point of the test and not an anomaly. Rounds measured meanwhile are
+  stored but not analyzed.
+- A run moves as much traffic as the line carries in twenty seconds, and
+  everything else on the line is slower meanwhile. That is why it only
+  runs when you click, one at a time.
+
 ## Notes and limits
 
 - A rebuild replaces the binary and drops its file capability; re-run

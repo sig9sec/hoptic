@@ -70,6 +70,19 @@ export interface HopSeriesPoint {
   jitter_us: number | null;
 }
 
+/** One line capacity test (src/capacity.rs CapacityResult). */
+export interface CapacityResult {
+  vantage: string;
+  at_ms: number;
+  server: string;
+  download_bps: number;
+  upload_bps: number;
+  probe_host: string | null;
+  idle_rtt_us: number | null;
+  download_rtt_us: number | null;
+  upload_rtt_us: number | null;
+}
+
 export type ServerMessage =
   | {
       type: "snapshot";
@@ -90,7 +103,8 @@ export type ServerMessage =
       rounds: number;
     }
   | { type: "probe_round"; probe_id: string; round: Round }
-  | { type: "probe_done"; probe_id: string; error?: string | null };
+  | { type: "probe_done"; probe_id: string; error?: string | null }
+  | { type: "capacity"; result: CapacityResult | null; error?: string | null };
 
 /** How many rounds the server keeps per target (src/live.rs RING_ROUNDS). */
 export const RING_ROUNDS = 90;

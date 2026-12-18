@@ -427,6 +427,14 @@ Each milestone ends with something runnable and manually verifiable.
   vantage cannot reach a destination, the header states what the other
   vantages measuring it see. A pure function over the live snapshot,
   `frontend/src/compare.ts`, unit-tested with node:test)
+- Line capacity and latency under load (done in 2026-12: an on-demand
+  test in `src/capacity.rs` saturates the line for ten seconds per
+  direction against Cloudflare's speed endpoints with four streams, while
+  a one-second traceroute measures the latency rise. Results are stored
+  per vantage in `capacity_runs` (schema version 5), charted in the probe
+  view and written on the map at the start of the vantage's path. The
+  analyzer is paused for the run, so the expected latency rise is not an
+  event.)
 - RIPE Atlas integration for external vantage points.
 - Path MTU detection (tracepath-style). (done in 2026-11: probe view and
   `hoptic mtu`)

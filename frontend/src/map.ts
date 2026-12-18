@@ -38,6 +38,9 @@ export interface MapHandle {
   setPath: (targetId: string, rounds: Round[]) => void;
   /** Other vantages' paths to the same host, drawn behind the primary. */
   setOverlays: (paths: OverlayPath[]) => void;
+  /** The latest line capacity of the vantage that measured the shown
+   * path, written at the path's first node; `null` hides it. */
+  setCapacity: (label: string | null) => void;
   setVisible: (visible: boolean) => void;
   highlight: (ttl: number | null) => void;
   destroy: () => void;
@@ -103,6 +106,7 @@ export function createMap(callbacks: MapCallbacks): MapHandle {
   let pathLengths: number[] = [];
   let colorScaleMs = 1;
   let highlightTtl: number | null = null;
+  let capacityLabel: string | null = null;
   let visible = false;
   let frame = 0;
 
@@ -237,6 +241,26 @@ export function createMap(callbacks: MapCallbacks): MapHandle {
       }) as Layer,
     );
 
+    // The vantage's latest line capacity, next to where its path starts.
+    if (capacityLabel !== null && located.length > 0) {
+      layers.push(
+        new TextLayer<LocatedHop>({
+          id: "capacity",
+          data: [located[0]],
+          getPosition: (h) => h.position,
+          getText: () => capacityLabel ?? "",
+          getPixelOffset: [12, 12],
+          getSize: 12,
+          getColor: [57, 196, 143],
+          outlineColor: [11, 11, 15],
+          outlineWidth: 3,
+          fontSettings: { sdf: true },
+          fontFamily: "ui-monospace, monospace",
+          characterSet: "auto",
+          pickable: false,
+        }) as Layer,
+      );
+    }
     if (highlightTtl !== null) {
       const hop = located.find((h) => h.hop.ttl === highlightTtl);
       if (hop) {
@@ -307,10 +331,16 @@ export function createMap(callbacks: MapCallbacks): MapHandle {
     render();
   };
 
+  const setCapacity = (label: string | null) => {
+    capacityLabel = label;
+    render();
+  };
+
   return {
     el,
     setPath,
     setOverlays,
+    setCapacity,
     setVisible(next: boolean) {
       visible = next;
       if (visible) {
