@@ -542,6 +542,7 @@ function capacityChart(runs: CapacityResult[]): SVGSVGElement | null {
   const y = (bps: number) => height - pad - (bps / max) * (height - 2 * pad);
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  svg.setAttribute("preserveAspectRatio", "none");
   svg.setAttribute("class", "capacity-chart");
   svg.setAttribute("role", "img");
   svg.setAttribute("aria-label", "down and up capacity over time");
@@ -558,6 +559,7 @@ function capacityChart(runs: CapacityResult[]): SVGSVGElement | null {
     line.style.fill = "none";
     line.style.stroke = color;
     line.style.strokeWidth = "1.5";
+    line.style.vectorEffect = "non-scaling-stroke";
     svg.append(line);
   }
   return svg;
