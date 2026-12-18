@@ -36,6 +36,8 @@ pub struct CompletedRound {
     pub host: String,
     pub protocol: ProbeProtocol,
     pub port: u16,
+    /// Configured address family (`auto`, `ipv4`, `ipv6`); part of the identity.
+    pub family: String,
     pub probed_addr: IpAddr,
     pub completed_at: SystemTime,
     pub duration: Duration,
@@ -137,20 +139,21 @@ impl Store {
             .context("count rounds")
     }
 
-    /// Resolve a (vantage, host, protocol, port) identity to its database
-    /// row, if any rounds exist for it.
+    /// Resolve a (vantage, host, protocol, port, family) identity to its
+    /// database row, if any rounds exist for it.
     fn target_id(
         &self,
         vantage: &str,
         host: &str,
         protocol: &str,
         port: u16,
+        family: &str,
     ) -> anyhow::Result<Option<i64>> {
         self.conn
             .query_row(
                 "SELECT id FROM targets
-                 WHERE vantage = ?1 AND host = ?2 AND protocol = ?3 AND port = ?4",
-                params![vantage, host, protocol, port],
+                 WHERE vantage = ?1 AND host = ?2 AND protocol = ?3 AND port = ?4 AND family = ?5",
+                params![vantage, host, protocol, port, family],
                 |row| row.get(0),
             )
             .optional()
@@ -159,17 +162,20 @@ impl Store {
 
     /// Identities this database knows about that were not measured by the
     /// local vantage: the satellite targets a central instance shows.
-    pub fn remote_targets(
-        &self,
-        local: &str,
-    ) -> anyhow::Result<Vec<(String, String, String, u16)>> {
+    pub fn remote_targets(&self, local: &str) -> anyhow::Result<Vec<crate::live::Identity>> {
         let mut stmt = self.conn.prepare(
-            "SELECT DISTINCT vantage, host, protocol, port FROM targets
+            "SELECT DISTINCT vantage, host, protocol, port, family FROM targets
              WHERE vantage != ?1 ORDER BY vantage, host",
         )?;
         let rows = stmt
             .query_map(params![local], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
             })?
             .collect::<Result<Vec<_>, _>>()
             .context("load remote targets")?;
@@ -185,23 +191,26 @@ impl Store {
         host: &str,
         protocol: &str,
         port: u16,
+        family: &str,
         limit: usize,
     ) -> anyhow::Result<Vec<crate::live::LiveRound>> {
-        self.rounds_before(vantage, host, protocol, port, None, limit)
+        self.rounds_before(vantage, host, protocol, port, family, None, limit)
     }
 
     /// Rounds completed at or before `before_ms` (None means now), for the
     /// replay view.
+    #[allow(clippy::too_many_arguments)]
     pub fn rounds_before(
         &self,
         vantage: &str,
         host: &str,
         protocol: &str,
         port: u16,
+        family: &str,
         before_ms: Option<i64>,
         limit: usize,
     ) -> anyhow::Result<Vec<crate::live::LiveRound>> {
-        let target_id = self.target_id(vantage, host, protocol, port)?;
+        let target_id = self.target_id(vantage, host, protocol, port, family)?;
         let Some(target_id) = target_id else {
             return Ok(Vec::new());
         };
@@ -283,27 +292,19 @@ impl Store {
 
     /// Store an analysis event. The target identity is resolved to its
     /// database row, like rounds are.
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_event(
         &mut self,
         vantage: &str,
         host: &str,
         protocol: &str,
         port: u16,
+        family: &str,
         event: &crate::analyze::NewEvent,
         at_ms: i64,
     ) -> anyhow::Result<i64> {
         let tx = self.conn.transaction()?;
-        tx.execute(
-            "INSERT INTO targets (vantage, host, protocol, port) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (vantage, host, protocol, port) DO NOTHING",
-            params![vantage, host, protocol, port],
-        )?;
-        let target_id: i64 = tx.query_row(
-            "SELECT id FROM targets
-             WHERE vantage = ?1 AND host = ?2 AND protocol = ?3 AND port = ?4",
-            params![vantage, host, protocol, port],
-            |row| row.get(0),
-        )?;
+        let target_id = ensure_target(&tx, vantage, host, protocol, port, family)?;
         tx.execute(
             "INSERT INTO events (target_id, at, severity, kind, message, detail)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -326,7 +327,7 @@ impl Store {
     pub fn recent_events(&self, limit: usize) -> anyhow::Result<Vec<crate::live::EventInfo>> {
         let mut stmt = self.conn.prepare(
             "SELECT e.id, e.at, e.severity, e.kind, e.message, e.detail,
-                    t.vantage, t.host, t.protocol, t.port
+                    t.vantage, t.host, t.protocol, t.port, t.family
              FROM events e LEFT JOIN targets t ON t.id = e.target_id
              ORDER BY e.id DESC LIMIT ?1",
         )?;
@@ -335,6 +336,7 @@ impl Store {
             let host: Option<String> = row.get(7)?;
             let protocol: Option<String> = row.get(8)?;
             let port: Option<u16> = row.get(9)?;
+            let family: Option<String> = row.get(10)?;
             Ok(crate::live::EventInfo {
                 id: row.get(0)?,
                 at_ms: row.get(1)?,
@@ -342,9 +344,15 @@ impl Store {
                 kind: row.get(3)?,
                 message: row.get(4)?,
                 detail: row.get(5)?,
-                target_id: match (row_vantage, host, protocol, port) {
-                    (Some(row_vantage), Some(host), Some(protocol), Some(port)) => {
-                        Some(crate::live::identity(&row_vantage, &host, &protocol, port))
+                target_id: match (row_vantage, host, protocol, port, family) {
+                    (Some(row_vantage), Some(host), Some(protocol), Some(port), Some(family)) => {
+                        Some(crate::live::identity(
+                            &row_vantage,
+                            &host,
+                            &protocol,
+                            port,
+                            &family,
+                        ))
                     }
                     _ => None,
                 },
@@ -361,9 +369,10 @@ impl Store {
         host: &str,
         protocol: &str,
         port: u16,
+        family: &str,
         limit_rounds: usize,
     ) -> anyhow::Result<Vec<RouteRun>> {
-        let target_id = self.target_id(vantage, host, protocol, port)?;
+        let target_id = self.target_id(vantage, host, protocol, port, family)?;
         let Some(target_id) = target_id else {
             return Ok(Vec::new());
         };
@@ -405,28 +414,33 @@ impl Store {
         host: &str,
         protocol: &str,
         port: u16,
+        family: &str,
         since_ms: i64,
     ) -> anyhow::Result<Vec<HopSeriesPoint>> {
         let mut stmt = self.conn.prepare(
             "SELECT a.addr, a.hour, a.samples, a.timeouts, a.p50_us, a.p95_us, a.p99_us, a.jitter_us
              FROM agg_hourly a
              JOIN targets t ON t.id = a.target_id
-             WHERE t.vantage = ?1 AND t.host = ?2 AND t.protocol = ?3 AND t.port = ?4 AND a.hour >= ?5
+             WHERE t.vantage = ?1 AND t.host = ?2 AND t.protocol = ?3 AND t.port = ?4
+               AND t.family = ?5 AND a.hour >= ?6
              ORDER BY a.addr, a.hour",
         )?;
         let rows = stmt
-            .query_map(params![vantage, host, protocol, port, since_ms], |row| {
-                Ok(HopSeriesPoint {
-                    addr: row.get(0)?,
-                    hour_ms: row.get(1)?,
-                    samples: row.get(2)?,
-                    timeouts: row.get(3)?,
-                    p50_us: row.get(4)?,
-                    p95_us: row.get(5)?,
-                    p99_us: row.get(6)?,
-                    jitter_us: row.get(7)?,
-                })
-            })?
+            .query_map(
+                params![vantage, host, protocol, port, family, since_ms],
+                |row| {
+                    Ok(HopSeriesPoint {
+                        addr: row.get(0)?,
+                        hour_ms: row.get(1)?,
+                        samples: row.get(2)?,
+                        timeouts: row.get(3)?,
+                        p50_us: row.get(4)?,
+                        p95_us: row.get(5)?,
+                        p99_us: row.get(6)?,
+                        jitter_us: row.get(7)?,
+                    })
+                },
+            )?
             .collect::<Result<Vec<_>, _>>()
             .context("load hop series")?;
         Ok(rows)
@@ -572,26 +586,13 @@ fn insert_round(tx: &Transaction<'_>, round: &CompletedRound) -> anyhow::Result<
             round.round.hops.len()
         );
     }
-    tx.execute(
-        "INSERT INTO targets (vantage, host, protocol, port) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT (vantage, host, protocol, port) DO NOTHING",
-        params![
-            round.vantage,
-            round.host,
-            round.protocol.as_str(),
-            round.port
-        ],
-    )?;
-    let target_id: i64 = tx.query_row(
-        "SELECT id FROM targets
-         WHERE vantage = ?1 AND host = ?2 AND protocol = ?3 AND port = ?4",
-        params![
-            round.vantage,
-            round.host,
-            round.protocol.as_str(),
-            round.port
-        ],
-        |row| row.get(0),
+    let target_id = ensure_target(
+        tx,
+        &round.vantage,
+        &round.host,
+        round.protocol.as_str(),
+        round.port,
+        &round.family,
     )?;
     tx.execute(
         "INSERT INTO rounds (
@@ -634,6 +635,30 @@ fn insert_round(tx: &Transaction<'_>, round: &CompletedRound) -> anyhow::Result<
         )?;
     }
     Ok(round_id)
+}
+
+/// The database row for a target identity, created on first use.
+fn ensure_target(
+    tx: &Transaction<'_>,
+    vantage: &str,
+    host: &str,
+    protocol: &str,
+    port: u16,
+    family: &str,
+) -> anyhow::Result<i64> {
+    tx.execute(
+        "INSERT INTO targets (vantage, host, protocol, port, family)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (vantage, host, protocol, port, family) DO NOTHING",
+        params![vantage, host, protocol, port, family],
+    )?;
+    tx.query_row(
+        "SELECT id FROM targets
+         WHERE vantage = ?1 AND host = ?2 AND protocol = ?3 AND port = ?4 AND family = ?5",
+        params![vantage, host, protocol, port, family],
+        |row| row.get(0),
+    )
+    .context("find target")
 }
 
 /// An hour is rolled up exactly once. Retention deletes raw rounds with a
@@ -871,7 +896,7 @@ const SCHEMA: &str = "
 CREATE TABLE schema_migrations (
     version INTEGER NOT NULL
 );
-INSERT INTO schema_migrations (version) VALUES (3);
+INSERT INTO schema_migrations (version) VALUES (4);
 
 CREATE TABLE targets (
     id INTEGER PRIMARY KEY,
@@ -879,7 +904,8 @@ CREATE TABLE targets (
     host TEXT NOT NULL,
     protocol TEXT NOT NULL,
     port INTEGER NOT NULL,
-    UNIQUE (vantage, host, protocol, port)
+    family TEXT NOT NULL,
+    UNIQUE (vantage, host, protocol, port, family)
 );
 
 CREATE TABLE rounds (
@@ -949,7 +975,7 @@ CREATE TABLE rolled_hours (
 /// Current schema version. Before the first public release a schema
 /// change edits SCHEMA and bumps this number; older databases are
 /// rejected (see `migrate`), not migrated.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 #[cfg(test)]
 mod tests {
@@ -1000,6 +1026,7 @@ mod tests {
             host: "1.1.1.1".to_string(),
             protocol: ProbeProtocol::Icmp,
             port: 0,
+            family: "auto".to_string(),
             probed_addr: addr([1, 1, 1, 1]),
             completed_at,
             duration: Duration::from_secs(30),
@@ -1213,7 +1240,7 @@ mod tests {
         let store = Store::open_readonly(&path).unwrap();
         assert!(
             store
-                .recent_rounds(VANTAGE, "1.1.1.1", "icmp", 0, 5)
+                .recent_rounds(VANTAGE, "1.1.1.1", "icmp", 0, "auto", 5)
                 .unwrap()
                 .is_empty()
         );
@@ -1234,10 +1261,10 @@ mod tests {
         };
         let now = 2_000_000_000_000;
         store
-            .insert_event(VANTAGE, "1.1.1.1", "icmp", 0, &event, 1_000)
+            .insert_event(VANTAGE, "1.1.1.1", "icmp", 0, "auto", &event, 1_000)
             .unwrap();
         store
-            .insert_event(VANTAGE, "1.1.1.1", "icmp", 0, &event, now)
+            .insert_event(VANTAGE, "1.1.1.1", "icmp", 0, "auto", &event, now)
             .unwrap();
         store
             .maintain(now, Duration::from_secs(7 * 24 * 60 * 60))
@@ -1271,7 +1298,7 @@ mod tests {
                 .unwrap();
         }
         let rounds = store
-            .recent_rounds(VANTAGE, "1.1.1.1", "icmp", 0, 2)
+            .recent_rounds(VANTAGE, "1.1.1.1", "icmp", 0, "auto", 2)
             .unwrap();
         assert_eq!(rounds.len(), 2, "limit applies");
         assert_eq!(
@@ -1292,7 +1319,7 @@ mod tests {
         );
         assert!(
             store
-                .recent_rounds(VANTAGE, "9.9.9.9", "icmp", 0, 5)
+                .recent_rounds(VANTAGE, "9.9.9.9", "icmp", 0, "auto", 5)
                 .unwrap()
                 .is_empty(),
             "unknown identity hydrates empty"
@@ -1333,7 +1360,7 @@ mod tests {
                 .unwrap();
         }
         let runs = store
-            .route_runs(VANTAGE, "1.1.1.1", "icmp", 0, 100)
+            .route_runs(VANTAGE, "1.1.1.1", "icmp", 0, "auto", 100)
             .unwrap();
         assert_eq!(runs.len(), 2, "a recurring path is a separate run");
         assert_eq!(runs[0].rounds, 2);
@@ -1343,7 +1370,7 @@ mod tests {
         assert!(runs[0].end_ms < runs[1].start_ms);
         assert_eq!(
             store
-                .route_runs(VANTAGE, "9.9.9.9", "icmp", 0, 10)
+                .route_runs(VANTAGE, "9.9.9.9", "icmp", 0, "auto", 10)
                 .unwrap()
                 .len(),
             0,
@@ -1369,7 +1396,7 @@ mod tests {
             .maintain(hour + HOUR_MS + 1, Duration::from_secs(7 * 24 * 60 * 60))
             .unwrap();
         let points = store
-            .hop_series(VANTAGE, "1.1.1.1", "icmp", 0, hour - 1)
+            .hop_series(VANTAGE, "1.1.1.1", "icmp", 0, "auto", hour - 1)
             .unwrap();
         assert_eq!(points.len(), 2);
         assert_eq!(points[0].addr, "1.1.1.1");
@@ -1377,7 +1404,7 @@ mod tests {
         // a window that starts after the data is empty
         assert!(
             store
-                .hop_series(VANTAGE, "1.1.1.1", "icmp", 0, hour + 2 * HOUR_MS)
+                .hop_series(VANTAGE, "1.1.1.1", "icmp", 0, "auto", hour + 2 * HOUR_MS)
                 .unwrap()
                 .is_empty()
         );
@@ -1419,22 +1446,59 @@ mod tests {
                 "sat".to_string(),
                 "1.1.1.1".to_string(),
                 "icmp".to_string(),
-                0
+                0,
+                "auto".to_string()
             )]
         );
         assert_eq!(
             store
-                .recent_rounds(VANTAGE, "1.1.1.1", "icmp", 0, 10)
+                .recent_rounds(VANTAGE, "1.1.1.1", "icmp", 0, "auto", 10)
                 .unwrap()
                 .len(),
             1
         );
         assert_eq!(
             store
-                .recent_rounds("sat", "1.1.1.1", "icmp", 0, 10)
+                .recent_rounds("sat", "1.1.1.1", "icmp", 0, "auto", 10)
                 .unwrap()
                 .len(),
             1
+        );
+    }
+
+    /// The address family is part of the identity: the same name over IPv4
+    /// and over IPv6 is two targets with separate histories.
+    #[test]
+    fn the_address_family_separates_targets() {
+        let mut store = Store::open_in_memory().unwrap();
+        for (family, at) in [("ipv4", 1_000), ("ipv6", 2_000)] {
+            store
+                .insert_round(&CompletedRound {
+                    family: family.to_string(),
+                    ..completed(
+                        at,
+                        vec![hop(1, Some(addr([1, 1, 1, 1])), Some(10))],
+                        vec![enrichment(None)],
+                    )
+                })
+                .unwrap();
+        }
+        let v4 = store
+            .recent_rounds(VANTAGE, "1.1.1.1", "icmp", 0, "ipv4", 10)
+            .unwrap();
+        let v6 = store
+            .recent_rounds(VANTAGE, "1.1.1.1", "icmp", 0, "ipv6", 10)
+            .unwrap();
+        assert_eq!(v4.len(), 1);
+        assert_eq!(v6.len(), 1);
+        assert_eq!(v4[0].completed_at_ms, 1_000);
+        assert_eq!(v6[0].completed_at_ms, 2_000);
+        assert!(
+            store
+                .recent_rounds(VANTAGE, "1.1.1.1", "icmp", 0, "auto", 10)
+                .unwrap()
+                .is_empty(),
+            "auto is a third identity, not a wildcard"
         );
     }
 }

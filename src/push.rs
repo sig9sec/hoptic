@@ -34,6 +34,8 @@ pub struct PushItem {
     pub host: String,
     pub protocol: String,
     pub port: u16,
+    /// Configured address family: `auto`, `ipv4`, or `ipv6`.
+    pub family: String,
     pub round: LiveRound,
 }
 
@@ -48,6 +50,7 @@ struct IngestRound<'a> {
     host: &'a str,
     protocol: &'a str,
     port: u16,
+    family: &'a str,
     round: &'a LiveRound,
 }
 
@@ -107,6 +110,7 @@ fn deliver(config: &PushConfig, vantage: &str, backlog: &VecDeque<PushItem>) -> 
             host: &item.host,
             protocol: &item.protocol,
             port: item.port,
+            family: &item.family,
             round: &item.round,
         })
         .collect();
@@ -146,6 +150,7 @@ mod tests {
             host: host.to_string(),
             protocol: "icmp".to_string(),
             port: 0,
+            family: "auto".to_string(),
             round: crate::live::LiveRound {
                 completed_at_ms: 1,
                 duration_ms: 30_000,
@@ -202,6 +207,7 @@ mod tests {
                 host: &i.host,
                 protocol: &i.protocol,
                 port: i.port,
+                family: &i.family,
                 round: &i.round,
             })
             .collect();
@@ -212,5 +218,6 @@ mod tests {
         let json = serde_json::to_string(&body).unwrap();
         assert!(json.contains(r#""vantage":"sat""#), "{json}");
         assert!(json.contains(r#""host":"1.1.1.1""#), "{json}");
+        assert!(json.contains(r#""family":"auto""#), "{json}");
     }
 }

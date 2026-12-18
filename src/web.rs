@@ -85,7 +85,7 @@ pub fn ingest_router(state: IngestState) -> Router {
 
 #[derive(Debug, Deserialize)]
 struct RoundsQuery {
-    /// Wire identity of the target: `host|protocol|port`.
+    /// Wire identity of the target: `vantage|host|protocol|port|family`.
     target: String,
     /// Only rounds completed at or before this unix millisecond.
     until: Option<i64>,
@@ -94,16 +94,25 @@ struct RoundsQuery {
 
 /// History for the replay view: the rounds of one target ending at `until`.
 async fn api_rounds(State(state): State<AppState>, Query(query): Query<RoundsQuery>) -> Response {
-    let Some((vantage, host, protocol, port)) = crate::live::split_identity(&query.target) else {
+    let Some((vantage, host, protocol, port, family)) = crate::live::split_identity(&query.target)
+    else {
         return (
             StatusCode::BAD_REQUEST,
-            "target must be vantage|host|protocol|port",
+            "target must be vantage|host|protocol|port|family",
         )
             .into_response();
     };
     let limit = query.limit.unwrap_or(crate::live::RING_ROUNDS).min(500);
     let store = state.read.lock().expect("read store poisoned");
-    match store.rounds_before(&vantage, &host, &protocol, port, query.until, limit) {
+    match store.rounds_before(
+        &vantage,
+        &host,
+        &protocol,
+        port,
+        &family,
+        query.until,
+        limit,
+    ) {
         Ok(rounds) => (
             [(header::CONTENT_TYPE, "application/json")],
             [(header::CACHE_CONTROL, "no-store")],
@@ -116,7 +125,7 @@ async fn api_rounds(State(state): State<AppState>, Query(query): Query<RoundsQue
 
 #[derive(Debug, Deserialize)]
 struct RoutesQuery {
-    /// Wire identity of the target: `host|protocol|port`.
+    /// Wire identity of the target: `vantage|host|protocol|port|family`.
     target: String,
     /// How many recent rounds the strip may compress (default 2000).
     limit: Option<usize>,
@@ -124,16 +133,17 @@ struct RoutesQuery {
 
 /// The route history strip: consecutive runs of an unchanged path.
 async fn api_routes(State(state): State<AppState>, Query(query): Query<RoutesQuery>) -> Response {
-    let Some((vantage, host, protocol, port)) = crate::live::split_identity(&query.target) else {
+    let Some((vantage, host, protocol, port, family)) = crate::live::split_identity(&query.target)
+    else {
         return (
             StatusCode::BAD_REQUEST,
-            "target must be vantage|host|protocol|port",
+            "target must be vantage|host|protocol|port|family",
         )
             .into_response();
     };
     let limit = query.limit.unwrap_or(2000).min(10_000);
     let store = state.read.lock().expect("read store poisoned");
-    match store.route_runs(&vantage, &host, &protocol, port, limit) {
+    match store.route_runs(&vantage, &host, &protocol, port, &family, limit) {
         Ok(runs) => (
             [(header::CONTENT_TYPE, "application/json")],
             [(header::CACHE_CONTROL, "no-store")],
@@ -146,7 +156,7 @@ async fn api_routes(State(state): State<AppState>, Query(query): Query<RoutesQue
 
 #[derive(Debug, Deserialize)]
 struct HopSeriesQuery {
-    /// Wire identity of the target: `host|protocol|port`.
+    /// Wire identity of the target: `vantage|host|protocol|port|family`.
     target: String,
     /// Window in hours, 1 to 168 (default 24).
     hours: Option<i64>,
@@ -157,17 +167,18 @@ async fn api_hopseries(
     State(state): State<AppState>,
     Query(query): Query<HopSeriesQuery>,
 ) -> Response {
-    let Some((vantage, host, protocol, port)) = crate::live::split_identity(&query.target) else {
+    let Some((vantage, host, protocol, port, family)) = crate::live::split_identity(&query.target)
+    else {
         return (
             StatusCode::BAD_REQUEST,
-            "target must be vantage|host|protocol|port",
+            "target must be vantage|host|protocol|port|family",
         )
             .into_response();
     };
     let hours = query.hours.unwrap_or(24).clamp(1, 168);
     let since = crate::live::now_ms() - hours * 3_600_000;
     let store = state.read.lock().expect("read store poisoned");
-    match store.hop_series(&vantage, &host, &protocol, port, since) {
+    match store.hop_series(&vantage, &host, &protocol, port, &family, since) {
         Ok(points) => (
             [(header::CONTENT_TYPE, "application/json")],
             [(header::CACHE_CONTROL, "no-store")],
@@ -371,6 +382,7 @@ struct IngestRound {
     host: String,
     protocol: String,
     port: u16,
+    family: String,
     round: crate::live::LiveRound,
 }
 
@@ -394,17 +406,22 @@ async fn api_ingest(
     if body.rounds.len() > 128 {
         return (StatusCode::PAYLOAD_TOO_LARGE, "too many rounds").into_response();
     }
-    let items: Vec<crate::push::PushItem> = body
-        .rounds
-        .into_iter()
-        .map(|round| crate::push::PushItem {
+    let mut items = Vec::with_capacity(body.rounds.len());
+    for round in body.rounds {
+        // The family becomes part of the stored identity, so only the
+        // three known names pass; anything else could not be displayed.
+        if !matches!(round.family.as_str(), "auto" | "ipv4" | "ipv6") {
+            return (StatusCode::BAD_REQUEST, "invalid family").into_response();
+        }
+        items.push(crate::push::PushItem {
             vantage: vantage.to_string(),
             host: round.host,
             protocol: round.protocol,
             port: round.port,
+            family: round.family,
             round: round.round,
-        })
-        .collect();
+        });
+    }
     let count = items.len();
     match state
         .writer
@@ -661,11 +678,12 @@ mod tests {
 
     fn info(host: &str) -> TargetInfo {
         TargetInfo {
-            id: format!("desk|{host}|icmp|0"),
+            id: format!("desk|{host}|icmp|0|auto"),
             vantage: "desk".to_string(),
             host: host.to_string(),
             protocol: "icmp".to_string(),
             port: 0,
+            family: "auto".to_string(),
             round_ms: 30_000,
             probed_addr: None,
         }
@@ -710,7 +728,12 @@ mod tests {
 
     #[tokio::test]
     async fn api_rounds_rejects_a_malformed_identity() {
-        for bad in ["1.1.1.1", "1.1.1.1|icmp", "1.1.1.1|icmp|zero"] {
+        for bad in [
+            "1.1.1.1",
+            "1.1.1.1|icmp",
+            "1.1.1.1|icmp|zero",
+            "desk|1.1.1.1|icmp|0",
+        ] {
             let response = app()
                 .oneshot(
                     Request::builder()
@@ -742,6 +765,7 @@ mod tests {
                         host: "1.1.1.1".to_string(),
                         protocol: ProbeProtocol::Icmp,
                         port: 0,
+                        family: "auto".to_string(),
                         probed_addr: IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
                         completed_at: UNIX_EPOCH
                             + Duration::from_millis(1_700_000_000_000 + i * 30_000),
@@ -768,7 +792,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/rounds?target=desk%7C1.1.1.1%7Cicmp%7C0")
+                    .uri("/api/rounds?target=desk%7C1.1.1.1%7Cicmp%7C0%7Cauto")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -786,7 +810,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri(format!(
-                        "/api/rounds?target=desk%7C1.1.1.1%7Cicmp%7C0&until={until}&limit=2"
+                        "/api/rounds?target=desk%7C1.1.1.1%7Cicmp%7C0%7Cauto&until={until}&limit=2"
                     ))
                     .body(Body::empty())
                     .unwrap(),
@@ -890,7 +914,7 @@ mod tests {
                 kind: "unreachable".to_string(),
                 message: "m".to_string(),
                 detail: None,
-                target_id: Some("desk|1.1.1.1|icmp|0".to_string()),
+                target_id: Some("desk|1.1.1.1|icmp|0|auto".to_string()),
             });
         }
         let response = router
@@ -919,7 +943,7 @@ mod tests {
         .unwrap();
         assert!(text.contains("hoptic_targets 1\n"), "{text}");
         assert!(
-            text.contains(r#"hoptic_target_rounds_total{target="desk|1.1.1.1|icmp|0"} 0"#),
+            text.contains(r#"hoptic_target_rounds_total{target="desk|1.1.1.1|icmp|0|auto"} 0"#),
             "{text}"
         );
         assert!(
@@ -973,6 +997,7 @@ mod tests {
                     host: "1.1.1.1".to_string(),
                     protocol: ProbeProtocol::Icmp,
                     port: 0,
+                    family: "auto".to_string(),
                     probed_addr: IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
                     completed_at: UNIX_EPOCH + Duration::from_millis(hour as u64 + 1_000),
                     duration: Duration::from_secs(1),
@@ -998,7 +1023,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/hopseries?target=desk%7C1.1.1.1%7Cicmp%7C0&hours=24")
+                    .uri("/api/hopseries?target=desk%7C1.1.1.1%7Cicmp%7C0%7Cauto&hours=24")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1129,7 +1154,7 @@ mod tests {
                         serde_json::json!({
                             "vantage": "sat",
                             "rounds": [{
-                                "host": "1.1.1.1", "protocol": "icmp", "port": 0,
+                                "host": "1.1.1.1", "protocol": "icmp", "port": 0, "family": "auto",
                                 "round": {
                                     "completed_at_ms": 1, "duration_ms": 30,
                                     "reason": "target_found", "target_found": true,
@@ -1155,23 +1180,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn api_ingest_rejects_an_invalid_vantage() {
-        let (router, _rx) = receiving("secret");
-        let response = router
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/ingest")
-                    .header("content-type", "application/json")
-                    .header("authorization", "Bearer secret")
-                    .body(Body::from(
-                        serde_json::json!({ "vantage": "bad|name", "rounds": [] }).to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    async fn api_ingest_rejects_an_invalid_vantage_or_family() {
+        let (router, rx) = receiving("secret");
+        let round = serde_json::json!({
+            "host": "1.1.1.1", "protocol": "icmp", "port": 0, "family": "nope",
+            "round": {
+                "completed_at_ms": 1, "duration_ms": 30,
+                "reason": "target_found", "target_found": true,
+                "probed_addr": "1.1.1.1", "hops": []
+            }
+        });
+        for body in [
+            serde_json::json!({ "vantage": "bad|name", "rounds": [] }),
+            serde_json::json!({ "vantage": "sat", "rounds": [round] }),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/ingest")
+                        .header("content-type", "application/json")
+                        .header("authorization", "Bearer secret")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        assert!(rx.try_recv().is_err(), "nothing reaches the writer");
     }
 
     #[test]

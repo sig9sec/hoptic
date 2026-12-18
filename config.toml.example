@@ -67,7 +67,7 @@
 [probe]
 round_duration = "30s"
 # protocol = "icmp"   # icmp, tcp, or udp
-# family = "auto"     # auto, ipv4, or ipv6
+# family = "auto"     # auto, ipv4, ipv6, or both (one target per family)
 # first_ttl = 1
 # max_ttl = 30
 

@@ -92,12 +92,7 @@ async function switchView(next: View): Promise<void> {
     const target = store.selectedTarget();
     if (target) {
       map.setPath(target.id, target.rounds);
-      const others = store.targets.filter(
-        (other) =>
-          other.id !== target.id &&
-          other.host === target.host &&
-          other.rounds.length > 0,
-      );
+      const others = otherVantages(target);
       map.setOverlays(
         others.map((other) => ({ vantage: other.vantage, rounds: other.rounds })),
       );
@@ -196,11 +191,33 @@ function tickSidebar(): void {
 function sidebarMeta(target: ClientTarget): string {
   const mode =
     target.protocol === "icmp" ? "icmp" : `${target.protocol}:${target.port}`;
+  const family = familyLabel(target);
   const last = target.rounds[target.rounds.length - 1];
   const when = last ? `${secondsAgo(last.completed_at_ms)} ago` : "waiting";
   const where =
     target.vantage === store.localVantage ? "" : `${target.vantage} - `;
-  return `${where}${mode} - ${when}`;
+  return `${where}${mode}${family ? ` ${family}` : ""} - ${when}`;
+}
+
+/** `ipv4` or `ipv6` when the target is pinned to one family, else "". */
+function familyLabel(target: ClientTarget): string {
+  return target.family === "auto" ? "" : target.family;
+}
+
+/**
+ * Other vantages measuring the same target: same name, protocol, port and
+ * address family. They draw behind the selected path on the map.
+ */
+function otherVantages(target: ClientTarget): ClientTarget[] {
+  return store.targets.filter(
+    (other) =>
+      other.id !== target.id &&
+      other.host === target.host &&
+      other.protocol === target.protocol &&
+      other.port === target.port &&
+      other.family === target.family &&
+      other.rounds.length > 0,
+  );
 }
 
 /** Local vantage first, then satellites grouped by name. */
@@ -246,15 +263,8 @@ function renderMain(): void {
   renderHeatmap(heatCanvas, rounds, tooltip);
   if (view === "map" && mapHandle) {
     mapHandle.setPath(target.id, target.rounds);
-    // other vantages measuring the same host draw behind, for comparison
-    const others = store.targets.filter(
-      (other) =>
-        other.id !== target.id &&
-        other.host === target.host &&
-        other.protocol === target.protocol &&
-        other.port === target.port &&
-        other.rounds.length > 0,
-    );
+    // other vantages measuring the same target draw behind, for comparison
+    const others = otherVantages(target);
     mapHandle.setOverlays(
       others.map((other) => ({ vantage: other.vantage, rounds: other.rounds })),
     );
@@ -376,6 +386,13 @@ function renderHeader(target: ClientTarget): void {
     vantage.className = "vantage-tag";
     vantage.textContent = `from ${target.vantage}`;
     h1.append(vantage);
+  }
+  const family = familyLabel(target);
+  if (family) {
+    const tag = document.createElement("span");
+    tag.className = "family-tag";
+    tag.textContent = family;
+    h1.append(tag);
   }
   const p = document.createElement("p");
   p.textContent = parts.join(" - ");

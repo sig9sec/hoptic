@@ -411,9 +411,10 @@ ul.feed {
   background: var(--blue);
 }
 
-/* remote-vantage tag in the header and sidebar */
+/* remote-vantage and address-family tags in the header */
 
-.vantage-tag {
+.vantage-tag,
+.family-tag {
   display: inline-block;
   margin-left: 10px;
   padding: 2px 8px;

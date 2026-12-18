@@ -29,6 +29,10 @@ touching the database; `hoptic update-geo` refreshes the MaxMind databases.
 - Every target in `config.toml` gets a probe thread (one traceroute round
   per interval, 30s by default). Rounds flow through one writer thread into
   SQLite (WAL) and out to every connected browser over a WebSocket.
+- A target is watched over one address family: `auto` picks IPv4 whenever
+  the name has an A record. To watch both, set `family = "both"` (or write
+  one `ipv4` and one `ipv6` entry): each family becomes its own target with
+  its own history, so IPv6 breakage shows up while IPv4 still works.
 - Hops are enriched once, when stored: reverse DNS via the system resolver,
   ASN and city-level geolocation from GeoLite2. History keeps the snapshot
   it was stored with.

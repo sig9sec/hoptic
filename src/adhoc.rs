@@ -155,6 +155,7 @@ fn run_probe(
             host: host.to_string(),
             protocol,
             port: target_port,
+            family: AddressFamily::Auto,
             probed_addr: addr,
             completed_at: SystemTime::now(),
             duration: started.elapsed(),

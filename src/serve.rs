@@ -31,6 +31,7 @@ pub(crate) struct RoundReport {
     pub(crate) host: String,
     pub(crate) protocol: ProbeProtocol,
     pub(crate) port: u16,
+    pub(crate) family: resolve::AddressFamily,
     pub(crate) probed_addr: std::net::IpAddr,
     pub(crate) completed_at: SystemTime,
     pub(crate) duration: Duration,
@@ -68,6 +69,7 @@ pub(crate) struct ProbeFailure {
     host: String,
     protocol: ProbeProtocol,
     port: u16,
+    family: resolve::AddressFamily,
     reason: String,
 }
 struct Running {
@@ -374,6 +376,7 @@ fn apply_writer_msg(
                 &failure.host,
                 failure.protocol.as_str(),
                 failure.port,
+                failure.family.as_str(),
             );
             let new_events = analyzer.on_probe_failure(
                 &target_id,
@@ -390,6 +393,7 @@ fn apply_writer_msg(
                 &failure.host,
                 failure.protocol.as_str(),
                 failure.port,
+                failure.family.as_str(),
                 new_events,
                 crate::live::now_ms(),
             );
@@ -400,11 +404,11 @@ fn apply_writer_msg(
             // a central restart shows remote rings again.
             let mut infos = local_infos.clone();
             match store.remote_targets(vantage) {
-                Ok(remotes) => {
-                    infos.extend(remotes.into_iter().map(|(vantage, host, protocol, port)| {
-                        TargetInfo::remote(&vantage, &host, &protocol, port)
-                    }))
-                }
+                Ok(remotes) => infos.extend(remotes.into_iter().map(
+                    |(vantage, host, protocol, port, family)| {
+                        TargetInfo::remote(&vantage, &host, &protocol, port, &family)
+                    },
+                )),
                 Err(err) => tracing::warn!("could not load remote targets: {err}"),
             }
             let ids: Vec<String> = infos.iter().map(|info| info.id.clone()).collect();
@@ -418,6 +422,7 @@ fn apply_writer_msg(
                     &info.host,
                     &info.protocol,
                     info.port,
+                    &info.family,
                     RING_ROUNDS,
                 ) {
                     Ok(rounds) => lock_live(live).attach_history(id, VecDeque::from(rounds)),
@@ -445,6 +450,7 @@ fn apply_writer_msg(
                     &info.host,
                     &info.protocol,
                     info.port,
+                    &info.family,
                     None,
                     1,
                 ) && let Some(last) = rounds.last()
@@ -494,14 +500,20 @@ fn store_report(
         .collect();
     let hops = report.round.hops.len();
     let found = report.round.target_found;
-    let target_id =
-        crate::live::identity(vantage, &report.host, report.protocol.as_str(), report.port);
+    let target_id = crate::live::identity(
+        vantage,
+        &report.host,
+        report.protocol.as_str(),
+        report.port,
+        report.family.as_str(),
+    );
     let round = LiveRound::from_report(&report, &enrichment);
     let record = CompletedRound {
         vantage: vantage.to_string(),
         host: report.host.clone(),
         protocol: report.protocol,
         port: report.port,
+        family: report.family.as_str().to_string(),
         probed_addr: report.probed_addr,
         completed_at: report.completed_at,
         duration: report.duration,
@@ -527,6 +539,7 @@ fn store_report(
             host: record.host.clone(),
             protocol: record.protocol.as_str().to_string(),
             port: record.port,
+            family: record.family.clone(),
             round: round.clone(),
         });
     }
@@ -555,6 +568,7 @@ fn store_report(
         &record.host,
         record.protocol.as_str(),
         record.port,
+        &record.family,
         events,
         at_ms,
     );
@@ -579,6 +593,7 @@ fn ingest_round(
         host: item.host.clone(),
         protocol,
         port: item.port,
+        family: item.family.clone(),
         probed_addr: item
             .round
             .probed_addr
@@ -594,7 +609,13 @@ fn ingest_round(
         tracing::warn!(target = %item.host, "ingest insert failed: {err}");
         return;
     }
-    let target_id = crate::live::identity(&item.vantage, &item.host, &item.protocol, item.port);
+    let target_id = crate::live::identity(
+        &item.vantage,
+        &item.host,
+        &item.protocol,
+        item.port,
+        &item.family,
+    );
     lock_live(live).push_round(&target_id, item.round.clone());
     let message = WsOut::Round {
         target_id,
@@ -615,13 +636,14 @@ fn dispatch_events(
     host: &str,
     protocol: &str,
     port: u16,
+    family: &str,
     events: Vec<crate::analyze::NewEvent>,
     at_ms: i64,
 ) {
-    let target_id = crate::live::identity(vantage, host, protocol, port);
+    let target_id = crate::live::identity(vantage, host, protocol, port, family);
     for event in events {
         let severity = event.severity.as_str();
-        match store.insert_event(vantage, host, protocol, port, &event, at_ms) {
+        match store.insert_event(vantage, host, protocol, port, family, &event, at_ms) {
             Ok(id) => {
                 let info = EventInfo {
                     id,
@@ -791,6 +813,7 @@ fn probe_loop(
                 host: spec.host.clone(),
                 protocol: spec.protocol,
                 port: spec.port,
+                family: spec.family,
                 reason,
             };
             if tx.send(WriterMsg::ProbeFailed(failure)).is_err() {
@@ -835,6 +858,7 @@ fn probe_loop(
         let host = spec.host.clone();
         let protocol = spec.protocol;
         let port = spec.port;
+        let family = spec.family;
         let started = Instant::now();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             probe::run(&cfg, |round| {
@@ -842,6 +866,7 @@ fn probe_loop(
                     host: host.clone(),
                     protocol,
                     port,
+                    family,
                     probed_addr: addr,
                     completed_at: SystemTime::now(),
                     duration: started.elapsed(),
@@ -978,6 +1003,7 @@ mod tests {
             host: host.to_string(),
             protocol: ProbeProtocol::Icmp,
             port: 0,
+            family: AddressFamily::Auto,
             probed_addr: IpAddr::V4(Ipv4Addr::from(addr)),
             completed_at: SystemTime::now(),
             duration: Duration::from_secs(30),
@@ -1129,7 +1155,7 @@ mod tests {
         assert_eq!(stored[0].kind, "unreachable");
         assert_eq!(
             stored[0].target_id.as_deref(),
-            Some(crate::live::identity(VANTAGE, "1.1.1.1", "icmp", 0).as_str())
+            Some(crate::live::identity(VANTAGE, "1.1.1.1", "icmp", 0, "auto").as_str())
         );
 
         // restart: the feed rehydrates from the events table
@@ -1157,6 +1183,7 @@ mod tests {
             host: host.to_string(),
             protocol: ProbeProtocol::Icmp,
             port: 0,
+            family: AddressFamily::Auto,
             probed_addr: IpAddr::V4(Ipv4Addr::from(addr)),
             completed_at: SystemTime::UNIX_EPOCH + Duration::from_millis((1000 + seq) as u64),
             duration: Duration::from_secs(30),
@@ -1221,6 +1248,7 @@ mod tests {
                     host: "1.1.1.1".to_string(),
                     protocol: ProbeProtocol::Icmp,
                     port: 0,
+                    family: AddressFamily::Auto,
                     reason: "Network is unreachable".to_string(),
                 }),
             );
@@ -1295,7 +1323,9 @@ mod tests {
             WriterMsg::Targets(infos),
         );
         assert!(
-            restarted.has_state(&crate::live::identity(VANTAGE, "1.1.1.1", "icmp", 0)),
+            restarted.has_state(&crate::live::identity(
+                VANTAGE, "1.1.1.1", "icmp", 0, "auto"
+            )),
             "the analyzer adopts the stored path as its reference"
         );
     }
@@ -1371,6 +1401,7 @@ mod tests {
             host: "1.1.1.1".to_string(),
             protocol: "icmp".to_string(),
             port: 0,
+            family: "auto".to_string(),
             round: crate::live::LiveRound {
                 completed_at_ms: 1_700_000_000_000,
                 duration_ms: 30_000,
@@ -1407,14 +1438,14 @@ mod tests {
         );
         let pushed = rx.try_recv().expect("ingested round is broadcast");
         assert!(pushed.contains("\"type\":\"round\""), "{pushed}");
-        assert!(pushed.contains("sat|1.1.1.1|icmp|0"), "{pushed}");
+        assert!(pushed.contains("sat|1.1.1.1|icmp|0|auto"), "{pushed}");
 
         // stored under the satellite identity, never analyzed (no
         // unreachable event fires despite target_found=false)
         assert_eq!(store.round_count().unwrap(), 1, "only the satellite round");
         assert_eq!(
             store
-                .recent_rounds("sat", "1.1.1.1", "icmp", 0, 5)
+                .recent_rounds("sat", "1.1.1.1", "icmp", 0, "auto", 5)
                 .unwrap()
                 .len(),
             1
@@ -1424,7 +1455,7 @@ mod tests {
                 .recent_events(10)
                 .unwrap()
                 .iter()
-                .all(|event| event.target_id.as_deref() != Some("sat|1.1.1.1|icmp|0")),
+                .all(|event| event.target_id.as_deref() != Some("sat|1.1.1.1|icmp|0|auto")),
             "ingested rounds produce no analysis"
         );
         let WsOut::Snapshot { targets, .. } = live.lock().unwrap().snapshot() else {

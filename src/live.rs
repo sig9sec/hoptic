@@ -22,8 +22,8 @@ pub const RING_ROUNDS: usize = 90;
 /// Everything the UI knows about a target, except its rounds.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TargetInfo {
-    /// Identity: `{vantage}|{host}|{protocol}|{port}`, stable across
-    /// restarts.
+    /// Identity: `{vantage}|{host}|{protocol}|{port}|{family}`, stable
+    /// across restarts.
     pub id: String,
     /// The vantage this target is measured from; the local instance's
     /// name for its own targets, the satellite's name for ingested ones.
@@ -31,6 +31,9 @@ pub struct TargetInfo {
     pub host: String,
     pub protocol: String,
     pub port: u16,
+    /// Configured address family: `auto`, `ipv4`, or `ipv6`. It is part of
+    /// the identity, so one name can be watched over both families.
+    pub family: String,
     /// Configured round duration, for display only.
     pub round_ms: u64,
     /// Address of the most recent round, if any.
@@ -41,11 +44,18 @@ pub struct TargetInfo {
 impl TargetInfo {
     pub fn from_config(vantage: &str, target: &TargetConfig) -> Self {
         Self {
-            id: identity(vantage, &target.host, target.protocol.as_str(), target.port),
+            id: identity(
+                vantage,
+                &target.host,
+                target.protocol.as_str(),
+                target.port,
+                target.family.as_str(),
+            ),
             vantage: vantage.to_string(),
             host: target.host.clone(),
             protocol: target.protocol.as_str().to_string(),
             port: target.port,
+            family: target.family.as_str().to_string(),
             round_ms: target.round_duration.as_millis() as u64,
             probed_addr: None,
         }
@@ -53,13 +63,14 @@ impl TargetInfo {
 
     /// A target announced by a satellite, whose round cadence the central
     /// instance does not know.
-    pub fn remote(vantage: &str, host: &str, protocol: &str, port: u16) -> Self {
+    pub fn remote(vantage: &str, host: &str, protocol: &str, port: u16, family: &str) -> Self {
         Self {
-            id: identity(vantage, host, protocol, port),
+            id: identity(vantage, host, protocol, port, family),
             vantage: vantage.to_string(),
             host: host.to_string(),
             protocol: protocol.to_string(),
             port,
+            family: family.to_string(),
             round_ms: 0,
             probed_addr: None,
         }
@@ -67,19 +78,24 @@ impl TargetInfo {
 }
 
 /// The identity string shared by the config, the store, and the UI:
-/// `vantage|host|protocol|port`.
-pub fn identity(vantage: &str, host: &str, protocol: &str, port: u16) -> String {
-    format!("{vantage}|{host}|{protocol}|{port}")
+/// `vantage|host|protocol|port|family`.
+pub fn identity(vantage: &str, host: &str, protocol: &str, port: u16, family: &str) -> String {
+    format!("{vantage}|{host}|{protocol}|{port}|{family}")
 }
 
+/// A target identity as plain values: (vantage, host, protocol, port,
+/// family).
+pub type Identity = (String, String, String, u16, String);
+
 /// Split an identity string back into its parts.
-pub fn split_identity(id: &str) -> Option<(String, String, String, u16)> {
-    let mut parts = id.splitn(4, '|');
+pub fn split_identity(id: &str) -> Option<Identity> {
+    let mut parts = id.splitn(5, '|');
     let vantage = parts.next()?;
     let host = parts.next()?;
     let protocol = parts.next()?;
     let port = parts.next()?.parse().ok()?;
-    if vantage.is_empty() || host.is_empty() || protocol.is_empty() {
+    let family = parts.next()?;
+    if vantage.is_empty() || host.is_empty() || protocol.is_empty() || family.is_empty() {
         return None;
     }
     Some((
@@ -87,6 +103,7 @@ pub fn split_identity(id: &str) -> Option<(String, String, String, u16)> {
         host.to_string(),
         protocol.to_string(),
         port,
+        family.to_string(),
     ))
 }
 
@@ -395,14 +412,14 @@ impl LiveState {
             .iter()
             .any(|target| target.info.id == target_id);
         if !is_known {
-            let Some((vantage, host, protocol, port)) = split_identity(target_id) else {
+            let Some((vantage, host, protocol, port, family)) = split_identity(target_id) else {
                 return;
             };
             if vantage == self.local_vantage {
                 return;
             }
             self.targets.push(LiveTarget {
-                info: TargetInfo::remote(&vantage, &host, &protocol, port),
+                info: TargetInfo::remote(&vantage, &host, &protocol, port, &family),
                 rounds: VecDeque::new(),
             });
         }
@@ -557,11 +574,12 @@ mod tests {
 
     fn info(host: &str, round_ms: u64) -> TargetInfo {
         TargetInfo {
-            id: identity("desk", host, "icmp", 0),
+            id: identity("desk", host, "icmp", 0, "auto"),
             vantage: "desk".to_string(),
             host: host.to_string(),
             protocol: "icmp".to_string(),
             port: 0,
+            family: "auto".to_string(),
             round_ms,
             probed_addr: None,
         }
@@ -596,8 +614,11 @@ mod tests {
     fn set_targets_keeps_rounds_and_reports_new_ids() {
         let mut state = LiveState::new("desk");
         let added = state.set_targets(vec![info("1.1.1.1", 30_000)]);
-        assert_eq!(added, vec![identity("desk", "1.1.1.1", "icmp", 0)]);
-        state.push_round(&identity("desk", "1.1.1.1", "icmp", 0), round(1, "1.1.1.1"));
+        assert_eq!(added, vec![identity("desk", "1.1.1.1", "icmp", 0, "auto")]);
+        state.push_round(
+            &identity("desk", "1.1.1.1", "icmp", 0, "auto"),
+            round(1, "1.1.1.1"),
+        );
 
         // Same id, new round_ms: rounds and last address survive.
         let added = state.set_targets(vec![info("1.1.1.1", 60_000)]);
@@ -612,7 +633,7 @@ mod tests {
 
         // A removed target disappears; a new one is reported for hydration.
         let added = state.set_targets(vec![info("8.8.8.8", 30_000)]);
-        assert_eq!(added, vec![identity("desk", "8.8.8.8", "icmp", 0)]);
+        assert_eq!(added, vec![identity("desk", "8.8.8.8", "icmp", 0, "auto")]);
         let WsOut::Snapshot { targets, .. } = state.snapshot() else {
             panic!("expected snapshot");
         };
@@ -625,7 +646,7 @@ mod tests {
         let mut state = LiveState::new("desk");
         state.set_targets(vec![info("1.1.1.1", 30_000)]);
         // a satellite round arrives for a target never announced
-        let sat_id = identity("sat", "1.1.1.1", "icmp", 0);
+        let sat_id = identity("sat", "1.1.1.1", "icmp", 0, "auto");
         state.push_round(&sat_id, round(1, "1.1.1.1"));
         let WsOut::Snapshot { targets, .. } = state.snapshot() else {
             panic!("expected snapshot");
@@ -640,7 +661,10 @@ mod tests {
             panic!("expected snapshot");
         };
         let ids: Vec<&String> = targets.iter().map(|t| &t.info.id).collect();
-        assert_eq!(ids, vec![&identity("desk", "9.9.9.9", "icmp", 0), &sat_id]);
+        assert_eq!(
+            ids,
+            vec![&identity("desk", "9.9.9.9", "icmp", 0, "auto"), &sat_id]
+        );
         assert_eq!(targets[1].rounds.len(), 1, "the remote ring survives");
     }
 
@@ -648,7 +672,10 @@ mod tests {
     fn a_local_round_never_creates_its_own_target() {
         let mut state = LiveState::new("desk");
         state.set_targets(vec![info("1.1.1.1", 30_000)]);
-        state.push_round(&identity("desk", "9.9.9.9", "icmp", 0), round(1, "9.9.9.9"));
+        state.push_round(
+            &identity("desk", "9.9.9.9", "icmp", 0, "auto"),
+            round(1, "9.9.9.9"),
+        );
         let WsOut::Snapshot { targets, .. } = state.snapshot() else {
             panic!("expected snapshot");
         };
@@ -662,7 +689,10 @@ mod tests {
     fn rounds_for_unknown_targets_are_dropped() {
         let mut state = LiveState::new("desk");
         state.set_targets(vec![info("1.1.1.1", 30_000)]);
-        state.push_round(&identity("desk", "9.9.9.9", "icmp", 0), round(1, "9.9.9.9"));
+        state.push_round(
+            &identity("desk", "9.9.9.9", "icmp", 0, "auto"),
+            round(1, "9.9.9.9"),
+        );
         let WsOut::Snapshot { targets, .. } = state.snapshot() else {
             panic!("expected snapshot");
         };
@@ -678,12 +708,12 @@ mod tests {
         state.set_targets(vec![info("1.1.1.1", 30_000)]);
         for i in 0..(RING_ROUNDS + 10) {
             state.push_round(
-                &identity("desk", "1.1.1.1", "icmp", 0),
+                &identity("desk", "1.1.1.1", "icmp", 0, "auto"),
                 round(i as i64, "1.1.1.1"),
             );
         }
         state.attach_history(
-            &identity("desk", "1.1.1.1", "icmp", 0),
+            &identity("desk", "1.1.1.1", "icmp", 0, "auto"),
             VecDeque::from(vec![round(-1, "1.1.1.1")]),
         );
         let WsOut::Snapshot { targets, .. } = state.snapshot() else {
@@ -707,16 +737,33 @@ mod tests {
         assert!(json["now_ms"].is_i64());
         assert_eq!(
             json["targets"][0]["id"],
-            identity("desk", "1.1.1.1", "icmp", 0)
+            identity("desk", "1.1.1.1", "icmp", 0, "auto")
         );
 
         let round = WsOut::Round {
-            target_id: identity("desk", "1.1.1.1", "icmp", 0),
+            target_id: identity("desk", "1.1.1.1", "icmp", 0, "auto"),
             round: round(1, "1.1.1.1"),
         };
         let json: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&round).unwrap()).unwrap();
         assert_eq!(json["type"], "round");
         assert_eq!(json["round"]["hops"][0]["ttl"], 1);
+    }
+
+    #[test]
+    fn identity_round_trips_and_rejects_the_old_four_part_form() {
+        let id = identity("desk", "example.com", "icmp", 0, "ipv6");
+        assert_eq!(id, "desk|example.com|icmp|0|ipv6");
+        assert_eq!(
+            split_identity(&id),
+            Some((
+                "desk".to_string(),
+                "example.com".to_string(),
+                "icmp".to_string(),
+                0,
+                "ipv6".to_string()
+            ))
+        );
+        assert_eq!(split_identity("desk|example.com|icmp|0"), None);
     }
 }

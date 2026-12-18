@@ -31,6 +31,8 @@ export interface TargetInfo {
   host: string;
   protocol: string;
   port: number;
+  /** Configured address family: "auto", "ipv4", or "ipv6". */
+  family: string;
   round_ms: number;
   probed_addr?: string;
 }

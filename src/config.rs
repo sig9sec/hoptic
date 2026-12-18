@@ -176,9 +176,16 @@ pub struct TargetKey {
 }
 
 impl TargetKey {
-    /// Database identity. Two keys with the same identity must not probe at once.
-    pub fn identity(&self) -> (String, ProbeProtocol, u16) {
-        (self.host.to_ascii_lowercase(), self.protocol, self.port)
+    /// Database identity. Two keys with the same identity must not probe at
+    /// once. The address family is part of it, so one name can be watched
+    /// over IPv4 and IPv6 as two targets.
+    pub fn identity(&self) -> (String, ProbeProtocol, u16, AddressFamily) {
+        (
+            self.host.to_ascii_lowercase(),
+            self.protocol,
+            self.port,
+            self.family,
+        )
     }
 }
 
@@ -210,7 +217,7 @@ pub fn parse(text: &str) -> anyhow::Result<Config> {
     }
     let mut targets = Vec::with_capacity(file.targets.len());
     for (index, target) in file.targets.into_iter().enumerate() {
-        targets.push(build_target(index, target, &defaults)?);
+        targets.extend(build_target(index, target, &defaults)?);
     }
     check_duplicates(&targets)?;
     let retention = match file.retention.as_deref() {
@@ -383,7 +390,7 @@ fn build_target(
     index: usize,
     target: FileTarget,
     defaults: &ProbeDefaults,
-) -> anyhow::Result<TargetConfig> {
+) -> anyhow::Result<Vec<TargetConfig>> {
     let where_ = format!("targets[{index}]");
     // Hostnames are case-insensitive and the database identity uses the host
     // string verbatim, so the parsed form is normalized once, here.
@@ -404,9 +411,13 @@ fn build_target(
         (ProbeProtocol::Tcp, None) => probe::DEFAULT_TCP_PORT,
         (ProbeProtocol::Udp, None) => probe::DEFAULT_UDP_PORT,
     };
-    let family = match target.family.as_deref() {
+    let setting = match target.family.as_deref() {
         Some(raw) => parse_family(Some(raw), &format!("{where_}.family"))?,
         None => defaults.family,
+    };
+    let families = match setting {
+        FamilySetting::One(family) => vec![family],
+        FamilySetting::Both => vec![AddressFamily::V4, AddressFamily::V6],
     };
     let first_ttl = target.first_ttl.unwrap_or(defaults.first_ttl);
     let max_ttl = target.max_ttl.unwrap_or(defaults.max_ttl);
@@ -417,14 +428,16 @@ fn build_target(
         anyhow::bail!("{where_}: max_ttl {max_ttl} is below first_ttl {first_ttl}");
     }
     if let Ok(addr) = host.parse::<IpAddr>() {
-        let matches = matches!(
-            (family, addr),
-            (AddressFamily::Auto, _)
-                | (AddressFamily::V4, IpAddr::V4(_))
-                | (AddressFamily::V6, IpAddr::V6(_))
-        );
-        if !matches {
-            anyhow::bail!("{where_}: host {host} does not match family {family}");
+        for family in &families {
+            let matches = matches!(
+                (*family, addr),
+                (AddressFamily::Auto, _)
+                    | (AddressFamily::V4, IpAddr::V4(_))
+                    | (AddressFamily::V6, IpAddr::V6(_))
+            );
+            if !matches {
+                anyhow::bail!("{where_}: host {host} does not match family {family}");
+            }
         }
     }
     let round_duration = match target.round_duration.as_deref() {
@@ -435,16 +448,19 @@ fn build_target(
         Some(raw) => Some(parse_duration(raw, &format!("{where_}.read_timeout"))?),
         None => defaults.read_timeout,
     };
-    Ok(TargetConfig {
-        host,
-        protocol,
-        port,
-        family,
-        first_ttl,
-        max_ttl,
-        round_duration,
-        read_timeout,
-    })
+    Ok(families
+        .into_iter()
+        .map(|family| TargetConfig {
+            host: host.clone(),
+            protocol,
+            port,
+            family,
+            first_ttl,
+            max_ttl,
+            round_duration,
+            read_timeout,
+        })
+        .collect())
 }
 
 fn check_duplicates(targets: &[TargetConfig]) -> anyhow::Result<()> {
@@ -455,10 +471,11 @@ fn check_duplicates(targets: &[TargetConfig]) -> anyhow::Result<()> {
             .any(|earlier| earlier.key().identity() == identity)
         {
             anyhow::bail!(
-                "duplicate target {} {} port {}",
+                "duplicate target {} {} port {} family {}",
                 target.host,
                 target.protocol.as_str(),
-                target.port
+                target.port,
+                target.family
             );
         }
     }
@@ -472,11 +489,26 @@ fn parse_protocol(raw: Option<&str>, field: &str) -> anyhow::Result<ProbeProtoco
     }
 }
 
-fn parse_family(raw: Option<&str>, field: &str) -> anyhow::Result<AddressFamily> {
-    match raw {
-        None => Ok(AddressFamily::Auto),
-        Some(raw) => AddressFamily::from_str(raw).map_err(|err| anyhow!("{field}: {err}")),
+/// The `family` setting as written. `both` turns one entry into two
+/// targets, so the name is watched over IPv4 and over IPv6.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FamilySetting {
+    One(AddressFamily),
+    Both,
+}
+
+fn parse_family(raw: Option<&str>, field: &str) -> anyhow::Result<FamilySetting> {
+    let Some(raw) = raw else {
+        return Ok(FamilySetting::One(AddressFamily::Auto));
+    };
+    if raw == "both" {
+        return Ok(FamilySetting::Both);
     }
+    AddressFamily::from_str(raw)
+        .map(FamilySetting::One)
+        .map_err(|_| {
+            anyhow!("{field}: unknown address family {raw:?}; expected auto, ipv4, ipv6, or both")
+        })
 }
 
 fn parse_duration(raw: &str, field: &str) -> anyhow::Result<Duration> {
@@ -504,7 +536,7 @@ fn default_data_dir() -> PathBuf {
 
 struct ProbeDefaults {
     protocol: ProbeProtocol,
-    family: AddressFamily,
+    family: FamilySetting,
     first_ttl: u8,
     max_ttl: u8,
     round_duration: Duration,
@@ -1005,5 +1037,69 @@ mod tests {
         .unwrap();
         let home = std::env::var("HOME").unwrap();
         assert_eq!(config.data_dir, PathBuf::from(home).join("hoptic-data"));
+    }
+
+    #[test]
+    fn a_name_can_be_watched_over_both_address_families() {
+        let config = parse(
+            r#"
+            [probe]
+            family = "both"
+            [[targets]]
+            host = "example.com"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.targets.len(), 2);
+        assert_eq!(config.targets[0].family, AddressFamily::V4);
+        assert_eq!(config.targets[1].family, AddressFamily::V6);
+        assert_ne!(
+            config.targets[0].key().identity(),
+            config.targets[1].key().identity(),
+            "the two families are distinct targets"
+        );
+
+        // explicit families work the same way, one entry each
+        let config = parse(
+            r#"
+            [[targets]]
+            host = "example.com"
+            family = "ipv4"
+            [[targets]]
+            host = "example.com"
+            family = "ipv6"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.targets.len(), 2);
+
+        // the same family for the same name twice is still a duplicate
+        let err = parse(
+            r#"
+            [[targets]]
+            host = "example.com"
+            family = "ipv6"
+            [[targets]]
+            host = "example.com"
+            family = "both"
+            "#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("duplicate target example.com icmp port 0 family ipv6"),
+            "{err}"
+        );
+
+        let err = parse(
+            r#"
+            [[targets]]
+            host = "example.com"
+            family = "dual"
+            "#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("ipv4, ipv6, or both"), "{err}");
     }
 }

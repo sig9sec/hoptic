@@ -80,6 +80,11 @@ recent past.
   probe traffic, and it is what makes ICMP rate-limits look like outages.
 - Hostnames resolve IPv4 first, then IPv6. The first address from the resolver
   is often IPv6, and a broken v6 path should not win by accident.
+- The address family is part of a target's identity
+  (`vantage|host|protocol|port|family`). An `ipv4` entry and an `ipv6` entry
+  for one name are two targets with separate history and analysis, and
+  `family = "both"` is shorthand for that pair. This is what makes IPv6
+  breakage on a dual-stack name visible.
 - A reply ends the path even when its source address is not the probed
   address (NAT, or a reply from another interface). Hops past that TTL are
   not part of the path: a TCP SYN with spare TTL still gets an answer from
@@ -433,6 +438,8 @@ Each milestone ends with something runnable and manually verifiable.
   change after a public release.
 - Follow-up (2026-12-18): satellite ingest moved to its own listener
   (`[receive] listen`), so the UI never leaves loopback; see Web API.
+- Follow-up (2026-12-18): the address family joined the target identity
+  and the schema moved to version 4; see Probe layer.
 
 ## Risks and honest caveats
 
