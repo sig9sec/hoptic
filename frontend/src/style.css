@@ -403,6 +403,11 @@ ul.feed {
   padding: 4px 0;
 }
 
+.feed-more {
+  margin: 0 0 8px;
+  text-align: center;
+}
+
 .event {
   display: flex;
   gap: 10px;

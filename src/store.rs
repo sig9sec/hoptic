@@ -325,39 +325,57 @@ impl Store {
     /// Recent events, newest first, with the target identity attached so
     /// the feed can label rows after a restart.
     pub fn recent_events(&self, limit: usize) -> anyhow::Result<Vec<crate::live::EventInfo>> {
+        self.events_before(None, limit)
+    }
+
+    /// Stored events older than the event `before` (all of them when
+    /// `None`), newest first: the pages behind the live feed.
+    pub fn events_before(
+        &self,
+        before: Option<i64>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<crate::live::EventInfo>> {
         let mut stmt = self.conn.prepare(
             "SELECT e.id, e.at, e.severity, e.kind, e.message, e.detail,
                     t.vantage, t.host, t.protocol, t.port, t.family
              FROM events e LEFT JOIN targets t ON t.id = e.target_id
-             ORDER BY e.id DESC LIMIT ?1",
+             WHERE (?1 IS NULL OR e.id < ?1)
+             ORDER BY e.id DESC LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
-            let row_vantage: Option<String> = row.get(6)?;
-            let host: Option<String> = row.get(7)?;
-            let protocol: Option<String> = row.get(8)?;
-            let port: Option<u16> = row.get(9)?;
-            let family: Option<String> = row.get(10)?;
-            Ok(crate::live::EventInfo {
-                id: row.get(0)?,
-                at_ms: row.get(1)?,
-                severity: row.get(2)?,
-                kind: row.get(3)?,
-                message: row.get(4)?,
-                detail: row.get(5)?,
-                target_id: match (row_vantage, host, protocol, port, family) {
-                    (Some(row_vantage), Some(host), Some(protocol), Some(port), Some(family)) => {
-                        Some(crate::live::identity(
+        let rows = stmt.query_map(
+            params![before, i64::try_from(limit).unwrap_or(i64::MAX)],
+            |row| {
+                let row_vantage: Option<String> = row.get(6)?;
+                let host: Option<String> = row.get(7)?;
+                let protocol: Option<String> = row.get(8)?;
+                let port: Option<u16> = row.get(9)?;
+                let family: Option<String> = row.get(10)?;
+                Ok(crate::live::EventInfo {
+                    id: row.get(0)?,
+                    at_ms: row.get(1)?,
+                    severity: row.get(2)?,
+                    kind: row.get(3)?,
+                    message: row.get(4)?,
+                    detail: row.get(5)?,
+                    target_id: match (row_vantage, host, protocol, port, family) {
+                        (
+                            Some(row_vantage),
+                            Some(host),
+                            Some(protocol),
+                            Some(port),
+                            Some(family),
+                        ) => Some(crate::live::identity(
                             &row_vantage,
                             &host,
                             &protocol,
                             port,
                             &family,
-                        ))
-                    }
-                    _ => None,
-                },
-            })
-        })?;
+                        )),
+                        _ => None,
+                    },
+                })
+            },
+        )?;
         rows.collect::<Result<Vec<_>, _>>().context("load events")
     }
 
@@ -1604,5 +1622,33 @@ mod tests {
         assert_eq!(runs[1].upload_bps, 50);
         assert_eq!(runs[1].upload_rtt_us, None);
         assert!(store.recent_capacity("sat", 10).unwrap().is_empty());
+    }
+
+    /// The feed pages backwards through stored events: each page ends
+    /// where the previous one began.
+    #[test]
+    fn events_page_backwards_from_an_id() {
+        let mut store = Store::open_in_memory().unwrap();
+        let event = crate::analyze::NewEvent {
+            severity: crate::analyze::Severity::Info,
+            kind: "test",
+            message: "event".to_string(),
+            detail: None,
+        };
+        for at in 1..=5 {
+            store
+                .insert_event(VANTAGE, "1.1.1.1", "icmp", 0, "auto", &event, at)
+                .unwrap();
+        }
+        let ids = |events: Vec<crate::live::EventInfo>| {
+            events.iter().map(|event| event.id).collect::<Vec<_>>()
+        };
+        let newest = store.events_before(None, 2).unwrap();
+        assert_eq!(ids(newest.clone()), [5, 4], "newest first");
+        let older = store.events_before(Some(newest[1].id), 2).unwrap();
+        assert_eq!(ids(older.clone()), [3, 2]);
+        let rest = store.events_before(Some(older[1].id), 2).unwrap();
+        assert_eq!(ids(rest.clone()), [1], "a short page is the end");
+        assert!(store.events_before(Some(rest[0].id), 2).unwrap().is_empty());
     }
 }

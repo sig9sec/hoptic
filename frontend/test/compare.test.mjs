@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { compare, comparisonText, reach } from "../src/compare.ts";
+import { withOlder } from "../src/history.ts";
 
 const NOW = 1_700_000_000_000;
 
@@ -91,4 +92,15 @@ test("silent vantages prove nothing", () => {
   assert.equal(compare(desk, silent, NOW), null, "nothing current to compare with");
   const partial = compare(desk, [...silent, target("tablet")], NOW);
   assert.deepEqual(partial, { up: ["tablet"], down: [] });
+});
+
+test("older events go in front of the known ones, each id once", () => {
+  const event = (id) => ({ id, at_ms: id, severity: "info", kind: "k", message: "m" });
+  const ids = (events) => events.map((entry) => entry.id);
+  // the server answers newest first
+  assert.deepEqual(ids(withOlder([event(3), event(4)], [event(2), event(1)])), [1, 2, 3, 4]);
+  // an event that reached the feed live is not repeated
+  assert.deepEqual(ids(withOlder([event(3), event(4)], [event(3), event(2)])), [2, 3, 4]);
+  assert.deepEqual(ids(withOlder([], [event(2)])), [2]);
+  assert.deepEqual(ids(withOlder([event(3)], [])), [3]);
 });

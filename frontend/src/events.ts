@@ -25,7 +25,21 @@ export function renderFeed(container: HTMLElement, onlySelected: boolean): void 
   for (const event of events) {
     list.appendChild(renderItem(event, hostOf(event.target_id)));
   }
-  container.replaceChildren(list);
+  // The live feed holds the latest events only; the rest is in the
+  // database, one page per click.
+  if (store.historyExhausted) {
+    container.replaceChildren(list);
+    return;
+  }
+  const more = document.createElement("p");
+  more.className = "feed-more";
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "secondary";
+  button.textContent = "older events";
+  button.addEventListener("click", () => void store.loadOlderEvents());
+  more.append(button);
+  container.replaceChildren(list, more);
 }
 
 function renderItem(event: EventInfo, host: string): HTMLLIElement {

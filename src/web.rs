@@ -151,6 +151,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/targets", get(api_targets))
         .route("/api/rounds", get(api_rounds))
         .route("/api/routes", get(api_routes))
+        .route("/api/events", get(api_events))
         .route("/api/hopseries", get(api_hopseries))
         .route("/api/probe", post(api_probe))
         .route("/api/mtu", post(api_mtu))
@@ -211,6 +212,29 @@ async fn api_rounds(State(state): State<AppState>, Query(query): Query<RoundsQue
             [(header::CONTENT_TYPE, "application/json")],
             [(header::CACHE_CONTROL, "no-store")],
             serde_json::json!({ "rounds": rounds }).to_string(),
+        )
+            .into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct EventsQuery {
+    /// Only events stored before this event id: the page behind the feed.
+    before: Option<i64>,
+    limit: Option<usize>,
+}
+
+/// Stored events, newest first. Without `before` this is what a restart
+/// shows; with it, the page behind what the feed already has.
+async fn api_events(State(state): State<AppState>, Query(query): Query<EventsQuery>) -> Response {
+    let limit = query.limit.unwrap_or(100).min(500);
+    let store = state.read.lock().expect("read store poisoned");
+    match store.events_before(query.before, limit) {
+        Ok(events) => (
+            [(header::CONTENT_TYPE, "application/json")],
+            [(header::CACHE_CONTROL, "no-store")],
+            serde_json::json!({ "events": events }).to_string(),
         )
             .into_response(),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")).into_response(),
@@ -1950,5 +1974,51 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// The events endpoint pages backwards through stored events.
+    #[tokio::test]
+    async fn api_events_pages_backwards() {
+        let (state, router) = state();
+        {
+            let mut store = state.read.lock().unwrap();
+            let event = crate::analyze::NewEvent {
+                severity: crate::analyze::Severity::Info,
+                kind: "test",
+                message: "event".to_string(),
+                detail: None,
+            };
+            for at in 1..=3 {
+                store
+                    .insert_event("desk", "1.1.1.1", "icmp", 0, "auto", &event, at)
+                    .unwrap();
+            }
+        }
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/events?limit=2")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&text_of(response).await).unwrap();
+        assert_eq!(body["events"].as_array().unwrap().len(), 2);
+        let oldest = body["events"][1]["id"].as_i64().unwrap();
+
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/events?before={oldest}&limit=2"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&text_of(response).await).unwrap();
+        assert_eq!(body["events"].as_array().unwrap().len(), 1, "the rest");
     }
 }

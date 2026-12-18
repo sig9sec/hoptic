@@ -207,6 +207,8 @@ machine.
 - `GET /api/rounds?target=&until=&limit=` - stored rounds for replay.
 - `GET /api/routes?target=` - consecutive runs of an unchanged path, the
   route history strip.
+- `GET /api/events?before=&limit=` - stored events, newest first; `before`
+  (an event id) pages back behind what the live feed holds.
 - `GET /api/hopseries?target=&hours=` - hourly per-hop aggregates for the
   long-term charts.
 - `POST /api/probe` - run an ad-hoc single-shot trace to any host, results

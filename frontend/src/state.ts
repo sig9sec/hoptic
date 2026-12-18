@@ -1,6 +1,7 @@
 // Client state: the rounds received from the server, plus one WebSocket
 // connection that keeps them current.
 
+import { withOlder } from "./history";
 import {
   RING_ROUNDS,
   CapacityResult,
@@ -13,6 +14,11 @@ import {
 export type ClientTarget = SnapshotTarget;
 
 export type Connection = "connecting" | "open" | "reconnecting";
+
+/** Live events kept before the oldest ones fall off. */
+const LIVE_EVENTS = 300;
+/** How many stored events one click of "older events" fetches. */
+const HISTORY_PAGE = 100;
 
 export interface RunningProbe {
   host: string;
@@ -30,6 +36,10 @@ export interface RunningProbe {
 class Store {
   targets: ClientTarget[] = [];
   events: EventInfo[] = [];
+  historyExhausted = false;
+  private loadingHistory = false;
+  /** Events fetched from history never fall off the end of the live list. */
+  private historyLoaded = 0;
   probes = new Map<string, RunningProbe>();
   /** Line capacity tests of this vantage, oldest first. */
   capacity: CapacityResult[] = [];
@@ -60,6 +70,8 @@ class Store {
     const stillThere = targets.some((target) => target.id === this.selected);
     this.targets = targets;
     this.events = events;
+    this.historyLoaded = 0;
+    this.historyExhausted = false;
     this.localVantage = localVantage;
     if (!stillThere) {
       this.selected = targets[0]?.id ?? null;
@@ -79,10 +91,34 @@ class Store {
 
   applyEvent(event: EventInfo): void {
     this.events.push(event);
-    if (this.events.length > 300) {
+    while (this.events.length > LIVE_EVENTS + this.historyLoaded) {
       this.events.shift();
     }
     this.emit();
+  }
+
+  /** Fetch the page of stored events just older than the oldest one
+   * known, and put it in front of the feed. A short page means the
+   * history is exhausted; a failed fetch is simply retried on the next
+   * click. */
+  async loadOlderEvents(): Promise<void> {
+    const oldest = this.events[0];
+    if (!oldest || this.historyExhausted || this.loadingHistory) return;
+    this.loadingHistory = true;
+    try {
+      const response = await fetch(`/api/events?before=${oldest.id}&limit=${HISTORY_PAGE}`);
+      if (!response.ok) return;
+      const body = (await response.json()) as { events: EventInfo[] };
+      const merged = withOlder(this.events, body.events);
+      this.historyLoaded += merged.length - this.events.length;
+      this.events = merged;
+      this.historyExhausted = body.events.length < HISTORY_PAGE;
+    } catch {
+      // nothing changes; the button stays
+    } finally {
+      this.loadingHistory = false;
+      this.emit();
+    }
   }
 
   applyProbeStarted(message: Extract<ServerMessage, { type: "probe_started" }>): void {
