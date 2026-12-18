@@ -1,6 +1,7 @@
 mod adhoc;
 mod allowlist;
 mod analyze;
+mod bgp;
 mod capacity;
 mod config;
 mod daily;

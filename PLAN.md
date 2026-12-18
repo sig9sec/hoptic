@@ -451,6 +451,11 @@ Each milestone ends with something runnable and manually verifiable.
   outages and probe failures of the last 24 hours. The writer thread
   computes it from the store; nothing is persisted, and a restart after
   the day's time waits for the next day, so it is never sent twice.)
+- BGP context on route changes (done in 2026-12: with `[bgp]` enabled a
+  thread watches the event bus, and on a route change asks RIPEstat
+  whether RIS saw BGP updates for the destination's prefix within 15
+  minutes; the answer joins the feed as an info `bgp_context` event.
+  `src/bgp.rs`.)
 - RIPE Atlas integration for external vantage points.
 - Path MTU detection (tracepath-style). (done in 2026-11: probe view and
   `hoptic mtu`)

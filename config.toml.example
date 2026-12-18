@@ -77,6 +77,13 @@
 # listen = "0.0.0.0:7701"
 # token = "shared-secret"
 
+# When the route to a target changes, ask RIPE RIS (through RIPEstat,
+# https://stat.ripe.net/docs/data_api) whether the destination's own
+# announcement moved at the time, and add the answer to the event feed.
+# Off by default: it sends the target's address to RIPE.
+# [bgp]
+# enabled = true
+
 # Defaults for every target. A target can override any of these.
 [probe]
 round_duration = "30s"

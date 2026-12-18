@@ -107,6 +107,18 @@ Events can reach you outside the browser. All channels are configured in
 
 Notifications are best-effort and never delay round storage.
 
+## BGP context on route changes
+
+A route change seen from your side has two possible causes: the path
+toward the destination moved, or the destination's own announcement moved
+in the global table, which reroutes everybody. With `[bgp] enabled`, every
+route-change event is followed in the feed by a `bgp_context` line that
+says which: RIPE RIS saw no update for the destination's prefix within 15
+minutes (the change is on the path), or it saw some (the destination's
+announcement moved). It is off by default because it sends the target's
+address to RIPE, and it is best-effort: when RIPEstat does not answer, no
+line appears.
+
 ## Path MTU
 
 The probe view and `hoptic mtu <host>` measure the largest unfragmented

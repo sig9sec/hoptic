@@ -231,7 +231,7 @@ fn send_results(
 
 /// Percent-encode a query value: vantage names are free-form within the
 /// character rules, so nothing but unreserved characters may go raw.
-fn urlencode(value: &str) -> String {
+pub(crate) fn urlencode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {

@@ -57,6 +57,15 @@ pub(crate) enum WriterMsg {
     },
     /// A finished capacity test, to store and publish.
     Capacity(Box<crate::capacity::CapacityResult>),
+    /// A finding about the destination's BGP announcement, stored and
+    /// published like an analysis event.
+    Bgp {
+        host: String,
+        protocol: String,
+        port: u16,
+        family: String,
+        event: crate::analyze::NewEvent,
+    },
 }
 
 impl std::fmt::Debug for WriterMsg {
@@ -69,6 +78,7 @@ impl std::fmt::Debug for WriterMsg {
             }
             Self::Ingest(items) => f.debug_tuple("Ingest").field(&items.len()).finish(),
             Self::Load { until_ms } => f.debug_tuple("Load").field(until_ms).finish(),
+            Self::Bgp { host, .. } => f.debug_tuple("Bgp").field(host).finish(),
             Self::Capacity(result) => f
                 .debug_tuple("Capacity")
                 .field(&result.download_bps)
@@ -131,6 +141,7 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
     let read_store = Store::open_readonly(&config.db_path())
         .context("open the database read-only for the web layer")?;
     let (writer_tx, writer_rx) = mpsc::sync_channel(64);
+    crate::bgp::spawn(config.bgp, events.clone(), writer_tx.clone());
     let server = spawn_web(
         &config.web.listen,
         Arc::clone(&live),
@@ -422,6 +433,27 @@ fn apply_writer_msg(
             if let Ok(json) = serde_json::to_string(&message) {
                 publish(events, json);
             }
+        }
+        WriterMsg::Bgp {
+            host,
+            protocol,
+            port,
+            family,
+            event,
+        } => {
+            dispatch_events(
+                store,
+                live,
+                events,
+                notify,
+                vantage,
+                &host,
+                &protocol,
+                port,
+                &family,
+                vec![event],
+                crate::live::now_ms(),
+            );
         }
         WriterMsg::ProbeFailed(failure) => {
             let target_id = crate::live::identity(

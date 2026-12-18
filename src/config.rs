@@ -37,6 +37,7 @@ pub struct Config {
     pub push: Option<PushConfig>,
     /// Accept rounds from satellite hoptics.
     pub receive: Option<ReceiveConfig>,
+    pub bgp: crate::bgp::BgpConfig,
     pub geo: Option<GeoCredentials>,
     pub targets: Vec<TargetConfig>,
 }
@@ -123,6 +124,7 @@ impl std::fmt::Debug for Config {
             .field("vantage", &self.vantage)
             .field("push", &self.push)
             .field("receive", &self.receive)
+            .field("bgp", &self.bgp)
             .field("geo", &self.geo)
             .field("targets", &self.targets)
             .finish()
@@ -311,6 +313,12 @@ pub fn parse(text: &str) -> anyhow::Result<Config> {
             None => None,
         },
         receive,
+        bgp: match file.bgp {
+            Some(bgp) => crate::bgp::BgpConfig {
+                enabled: bgp.enabled.unwrap_or(false),
+            },
+            None => crate::bgp::BgpConfig::default(),
+        },
         geo: match file.geo {
             Some(geo) => Some(build_geo(geo)?),
             None => None,
@@ -595,6 +603,7 @@ struct FileConfig {
     vantage: Option<String>,
     push: Option<FilePush>,
     receive: Option<FileReceive>,
+    bgp: Option<FileBgp>,
     geo: Option<FileGeo>,
     probe: Option<FileProbe>,
     web: Option<FileWeb>,
@@ -618,6 +627,12 @@ struct FileRemote {
     enabled: bool,
     #[serde(default)]
     allow: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileBgp {
+    enabled: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1239,5 +1254,29 @@ allow = [\"10.0.0.0/8\"]
             let err = parse(&text).unwrap_err().to_string();
             assert!(err.contains("notify.daily.at"), "{at}: {err}");
         }
+    }
+
+    /// BGP context is opt-in, since it sends target addresses to RIPE.
+    #[test]
+    fn bgp_context_is_off_unless_enabled() {
+        let config = parse(
+            r#"
+            [[targets]]
+            host = "1.1.1.1"
+            "#,
+        )
+        .unwrap();
+        assert!(!config.bgp.enabled);
+
+        let config = parse(
+            r#"
+            [bgp]
+            enabled = true
+            [[targets]]
+            host = "1.1.1.1"
+            "#,
+        )
+        .unwrap();
+        assert!(config.bgp.enabled);
     }
 }
