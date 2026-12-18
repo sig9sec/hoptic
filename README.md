@@ -102,6 +102,14 @@ the limiting hop uses the raw ICMP listener and needs it. A result marked
 *unverified* means no ICMP feedback came back - the number is then an
 upper bound, which is all a PMTU black hole reveals.
 
+## Development
+
+`make check` runs the Rust format check, clippy, and the tests; `make
+frontend-check` type-checks the UI. CI (`.github/workflows/ci.yml`) runs
+both on every push, audits the Rust and npm dependencies, and builds the
+release binary with the UI embedded as an artifact. The artifact arrives
+without its file capability, so run `setcap` on it before starting it.
+
 ## Notes and limits
 
 - A rebuild replaces the binary and drops its file capability; re-run
