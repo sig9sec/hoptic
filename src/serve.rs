@@ -118,7 +118,16 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
         .push
         .clone()
         .and_then(|push| crate::push::spawn(push, vantage.clone()));
+    // A satellite that accepts them also runs traces on request.
+    if let Some(push) = config.push.as_ref().filter(|push| push.remote.is_some()) {
+        crate::push::spawn_remote(
+            push.clone(),
+            vantage.clone(),
+            (config.city_db(), config.asn_db()),
+        );
+    }
     let (events, _) = broadcast::channel::<String>(256);
+    let commands = Arc::new(crate::web::CommandQueue::default());
     let read_store = Store::open_readonly(&config.db_path())
         .context("open the database read-only for the web layer")?;
     let (writer_tx, writer_rx) = mpsc::sync_channel(64);
@@ -129,12 +138,15 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
         Arc::new(Mutex::new(read_store)),
         Arc::new((config.city_db(), config.asn_db())),
         writer_tx.clone(),
+        Arc::clone(&commands),
         config.receive.clone().map(|receive| {
             (
                 receive.listen,
                 crate::web::IngestState {
                     writer: writer_tx.clone(),
                     token: receive.token,
+                    commands: Arc::clone(&commands),
+                    bus: events.clone(),
                 },
             )
         }),
@@ -224,6 +236,7 @@ fn spawn_web(
     read: Arc<Mutex<Store>>,
     geo: Arc<(std::path::PathBuf, std::path::PathBuf)>,
     writer: SyncSender<WriterMsg>,
+    commands: Arc<crate::web::CommandQueue>,
     ingest: Option<(std::net::SocketAddr, crate::web::IngestState)>,
 ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -252,6 +265,7 @@ fn spawn_web(
         geo,
         ad_hoc: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         capacity_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        commands,
         writer,
     });
     let server = runtime.spawn(async move {
@@ -1570,11 +1584,14 @@ mod tests {
             Arc::new(Mutex::new(Store::open_in_memory().unwrap())),
             Arc::new((std::path::PathBuf::new(), std::path::PathBuf::new())),
             mpsc::sync_channel(64).0,
+            Arc::new(crate::web::CommandQueue::default()),
             Some((
                 ingest,
                 crate::web::IngestState {
                     writer: tx,
                     token: "secret".to_string(),
+                    commands: Arc::new(crate::web::CommandQueue::default()),
+                    bus: broadcast::channel(16).0,
                 },
             )),
         )

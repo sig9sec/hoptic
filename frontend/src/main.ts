@@ -28,6 +28,7 @@ const probeSection = document.getElementById("probe-section") as HTMLElement;
 const probeHost = document.getElementById("probe-host") as HTMLInputElement;
 const probeProtocol = document.getElementById("probe-protocol") as HTMLSelectElement;
 const probePort = document.getElementById("probe-port") as HTMLInputElement;
+const probeVantage = document.getElementById("probe-vantage") as HTMLSelectElement;
 const probeRun = document.getElementById("probe-run") as HTMLButtonElement;
 const probeMtu = document.getElementById("probe-mtu") as HTMLButtonElement;
 const probeStatus = document.getElementById("probe-status") as HTMLElement;
@@ -304,6 +305,7 @@ async function runProbe(): Promise<void> {
   const body: Record<string, unknown> = { host, protocol: probeProtocol.value };
   const port = Number(probePort.value);
   if (port > 0) body.port = port;
+  if (probeVantage.value) body.vantage = probeVantage.value;
   const response = await fetch("/api/probe", {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -319,7 +321,22 @@ async function runProbe(): Promise<void> {
   renderProbe();
 }
 
+/** Offer every satellite that reported rounds as a place to trace from. */
+function renderVantageOptions(): void {
+  const vantages = [...new Set(store.targets.map((target) => target.vantage))]
+    .filter((vantage) => vantage !== store.localVantage)
+    .sort();
+  const current = probeVantage.value;
+  probeVantage.replaceChildren(new Option("from here", ""));
+  for (const vantage of vantages) {
+    probeVantage.append(new Option(`from ${vantage}`, vantage));
+  }
+  probeVantage.hidden = vantages.length === 0;
+  probeVantage.value = vantages.includes(current) ? current : "";
+}
+
 function renderProbe(): void {
+  renderVantageOptions();
   const latest = activeProbe ? store.probes.get(activeProbe) : undefined;
   if (!latest) {
     probeStatus.textContent = "run a short live trace to any host; nothing is stored";
@@ -327,7 +344,9 @@ function renderProbe(): void {
     return;
   }
   const mode = latest.protocol === "icmp" ? "icmp" : `${latest.protocol}:${latest.port}`;
-  const base = `${latest.host} (${latest.addr}, ${mode})`;
+  const base = `${latest.host} (${latest.addr}, ${mode})${
+    latest.vantage ? ` from ${latest.vantage}` : ""
+  }`;
   probeStatus.textContent = latest.done
     ? latest.error
       ? `${base}: ${latest.error}`

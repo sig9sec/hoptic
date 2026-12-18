@@ -101,6 +101,8 @@ export type ServerMessage =
       protocol: string;
       port: number;
       rounds: number;
+      /** The satellite running it, for a trace the central delegated. */
+      vantage?: string;
     }
   | { type: "probe_round"; probe_id: string; round: Round }
   | { type: "probe_done"; probe_id: string; error?: string | null }

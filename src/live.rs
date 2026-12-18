@@ -270,6 +270,9 @@ pub enum WsOut {
         protocol: String,
         port: u16,
         rounds: usize,
+        /// The satellite that runs it, when the trace was delegated.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        vantage: Option<String>,
     },
     /// One round of a running ad-hoc probe.
     ProbeRound { probe_id: String, round: LiveRound },

@@ -435,6 +435,13 @@ Each milestone ends with something runnable and manually verifiable.
   view and written on the map at the start of the vantage's path. The
   analyzer is paused for the run, so the expected latency rise is not an
   event.)
+- The reverse path through satellites (done in 2026-12: a satellite with
+  `[push.remote]` long-polls the central's ingest listener for trace
+  requests, behind the same token; the central's probe view can delegate a
+  trace to it, and the satellite returns the probe messages, which the
+  central publishes under the satellite's name. The satellite traces only
+  hosts whose resolved addresses all fall in its `allow` networks
+  (`src/allowlist.rs`). Nothing is stored.)
 - RIPE Atlas integration for external vantage points.
 - Path MTU detection (tracepath-style). (done in 2026-11: probe view and
   `hoptic mtu`)

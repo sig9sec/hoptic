@@ -46,6 +46,16 @@ pub struct Config {
 pub struct PushConfig {
     pub url: String,
     pub token: String,
+    /// Run traces the central instance asks for, within `allow`.
+    pub remote: Option<RemoteConfig>,
+}
+
+/// What a satellite will trace when its central instance asks: the path
+/// from the satellite toward a host, which is the reverse of what the
+/// central can see from its own side.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteConfig {
+    pub allow: crate::allowlist::AllowList,
 }
 
 /// Central side of multi-vantage: accepting rounds from satellites.
@@ -283,7 +293,20 @@ pub fn parse(text: &str) -> anyhow::Result<Config> {
             Some(push) => {
                 let url = require_nonempty(push.url.trim(), "push.url")?;
                 let token = require_nonempty(push.token.trim(), "push.token")?;
-                Some(PushConfig { url, token })
+                let remote = match push.remote {
+                    Some(remote) if remote.enabled => {
+                        if remote.allow.is_empty() {
+                            anyhow::bail!(
+                                "push.remote.allow is required when remote traces are enabled"
+                            );
+                        }
+                        Some(RemoteConfig {
+                            allow: crate::allowlist::AllowList::parse(&remote.allow)?,
+                        })
+                    }
+                    _ => None,
+                };
+                Some(PushConfig { url, token, remote })
             }
             None => None,
         },
@@ -566,6 +589,15 @@ struct FileConfig {
 struct FilePush {
     url: String,
     token: String,
+    remote: Option<FileRemote>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileRemote {
+    enabled: bool,
+    #[serde(default)]
+    allow: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1101,5 +1133,49 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("ipv4, ipv6, or both"), "{err}");
+    }
+
+    /// Remote traces are opt-in and bounded by an allow list of networks.
+    #[test]
+    fn remote_traces_need_an_allow_list_of_networks() {
+        let config = parse(
+            r#"
+            [push]
+            url = "http://central:7701"
+            token = "secret"
+            [push.remote]
+            enabled = true
+            allow = ["203.0.113.5", "10.0.0.0/8"]
+            [[targets]]
+            host = "1.1.1.1"
+            "#,
+        )
+        .unwrap();
+        let remote = config.push.unwrap().remote.expect("remote is enabled");
+        assert!(remote.allow.permits("10.1.2.3"));
+        assert!(!remote.allow.permits("192.0.2.1"));
+
+        // disabled or absent: no remote traces
+        for extra in [
+            "",
+            "[push.remote]
+enabled = false
+allow = [\"10.0.0.0/8\"]
+",
+        ] {
+            let config = parse(&format!(
+                "[push]\nurl = \"http://central:7701\"\ntoken = \"secret\"\n{extra}[[targets]]\nhost = \"1.1.1.1\"\n"
+            ))
+            .unwrap();
+            assert!(config.push.unwrap().remote.is_none());
+        }
+
+        // enabled without an allow list, or with a name instead of a network
+        for allow in ["", "allow = [\"central\"]\n"] {
+            let text = format!(
+                "[push]\nurl = \"http://central:7701\"\ntoken = \"secret\"\n[push.remote]\nenabled = true\n{allow}[[targets]]\nhost = \"1.1.1.1\"\n"
+            );
+            assert!(parse(&text).is_err(), "{text}");
+        }
     }
 }

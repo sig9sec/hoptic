@@ -2,6 +2,7 @@
 //! and a WebSocket that pushes every stored round. Satellite rounds arrive
 //! on a second listener that answers one route; see `ingest_router`.
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
@@ -37,6 +38,8 @@ pub struct AppState {
     pub ad_hoc: Arc<AtomicUsize>,
     /// Set while a capacity test runs: the line can only be loaded by one.
     pub capacity_running: Arc<std::sync::atomic::AtomicBool>,
+    /// Traces queued for satellites, shared with the ingest listener.
+    pub commands: Arc<CommandQueue>,
     /// The writer thread's channel: capacity tests tell it to hold its
     /// analysis while the line is loaded, and hand it their result.
     pub writer: std::sync::mpsc::SyncSender<crate::serve::WriterMsg>,
@@ -49,6 +52,86 @@ pub struct AppState {
 pub struct IngestState {
     pub writer: std::sync::mpsc::SyncSender<crate::serve::WriterMsg>,
     pub token: String,
+    /// Traces the UI queued for satellites; their long polls read it.
+    pub commands: Arc<CommandQueue>,
+    /// The UI's bus: a satellite's probe messages are published here.
+    pub bus: broadcast::Sender<String>,
+}
+
+/// How long a queued trace may wait for its satellite's first answer.
+const PICKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// Traces the UI has queued for satellites, by vantage, and the ones still
+/// waiting for the satellite's first answer.
+#[derive(Default)]
+pub struct CommandQueue {
+    waiting: Mutex<HashMap<String, VecDeque<crate::push::Command>>>,
+    awaited: Mutex<HashSet<String>>,
+    updated: tokio::sync::Notify,
+}
+
+impl CommandQueue {
+    /// Queue a trace for a satellite and wake its long poll.
+    pub fn enqueue(&self, vantage: &str, command: crate::push::Command) {
+        self.awaited
+            .lock()
+            .expect("command queue poisoned")
+            .insert(command.id.clone());
+        self.waiting
+            .lock()
+            .expect("command queue poisoned")
+            .entry(vantage.to_string())
+            .or_default()
+            .push_back(command);
+        self.updated.notify_waiters();
+    }
+
+    /// Everything queued for this satellite, waiting up to `wait` for the
+    /// first request. Empty when none arrived in time.
+    pub async fn take(
+        &self,
+        vantage: &str,
+        wait: std::time::Duration,
+    ) -> Vec<crate::push::Command> {
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            // Registered before the queue is checked, so a request queued
+            // in between still wakes this wait.
+            let woken = self.updated.notified();
+            {
+                let mut waiting = self.waiting.lock().expect("command queue poisoned");
+                if let Some(queue) = waiting.get_mut(vantage)
+                    && let Some(first) = queue.pop_front()
+                {
+                    return std::iter::once(first).chain(queue.drain(..)).collect();
+                }
+            }
+            if tokio::time::timeout_at(deadline, woken).await.is_err() {
+                return Vec::new();
+            }
+        }
+    }
+
+    /// The satellite answered for this trace, so nothing is awaited.
+    pub fn answered(&self, probe_id: &str) {
+        self.awaited
+            .lock()
+            .expect("command queue poisoned")
+            .remove(probe_id);
+    }
+
+    pub fn is_awaited(&self, probe_id: &str) -> bool {
+        self.awaited
+            .lock()
+            .expect("command queue poisoned")
+            .contains(probe_id)
+    }
+}
+
+/// The vantage rules shared by every ingest body: a short name without the
+/// separator that the wire identity uses.
+fn valid_vantage(vantage: &str) -> bool {
+    !vantage.is_empty() && !vantage.contains('|') && vantage.len() <= 63
 }
 
 #[derive(RustEmbed)]
@@ -89,6 +172,8 @@ pub fn router(state: AppState) -> Router {
 pub fn ingest_router(state: IngestState) -> Router {
     Router::new()
         .route("/api/ingest", post(api_ingest))
+        .route("/api/commands", get(api_commands))
+        .route("/api/results", post(api_results))
         .with_state(state)
 }
 
@@ -203,6 +288,16 @@ async fn api_probe(
     Json(request): Json<crate::adhoc::ProbeRequest>,
 ) -> Response {
     use crate::adhoc::SpawnError;
+    // A trace for a satellite is queued for it and answered over the
+    // ingest listener, as ordinary probe messages carrying its name.
+    if let Some(vantage) = request
+        .vantage
+        .as_deref()
+        .map(str::trim)
+        .filter(|vantage| !vantage.is_empty())
+    {
+        return queue_remote_probe(&state, &request, vantage);
+    }
     match crate::adhoc::spawn(
         request,
         Arc::clone(&state.geo),
@@ -400,6 +495,7 @@ async fn api_capacity_start(
                 host,
                 protocol: None,
                 port: None,
+                vantage: None,
             };
             match probe.validate() {
                 Ok((host, _, _)) => Some(host),
@@ -514,7 +610,7 @@ async fn api_ingest(
         return (StatusCode::BAD_REQUEST, "malformed body").into_response();
     };
     let vantage = body.vantage.trim();
-    if vantage.is_empty() || vantage.contains('|') || vantage.len() > 63 {
+    if !valid_vantage(vantage) {
         return (StatusCode::BAD_REQUEST, "invalid vantage").into_response();
     }
     if body.rounds.len() > 128 {
@@ -554,6 +650,155 @@ async fn api_ingest(
             (StatusCode::INTERNAL_SERVER_ERROR, "writer gone").into_response()
         }
     }
+}
+
+/// Queue a trace for a satellite. The probe id is the command id on both
+/// sides, so it can never clash with a local probe. A satellite that does
+/// not answer in time ends the probe with an error instead of leaving the
+/// UI waiting.
+fn queue_remote_probe(
+    state: &AppState,
+    request: &crate::adhoc::ProbeRequest,
+    vantage: &str,
+) -> Response {
+    let (host, protocol, port) = match request.validate() {
+        Ok(request) => request,
+        Err(message) => return (StatusCode::BAD_REQUEST, message).into_response(),
+    };
+    if !valid_vantage(vantage)
+        || vantage == state.live.lock().expect("live state poisoned").vantage()
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            "unknown vantage, or this instance: leave vantage out to trace from here",
+        )
+            .into_response();
+    }
+    let command = crate::push::Command {
+        id: format!(
+            "remote-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ),
+        host,
+        protocol: protocol.as_str().to_string(),
+        port: port.unwrap_or(0),
+    };
+    let probe_id = command.id.clone();
+    state.commands.enqueue(vantage, command);
+    let (queue, bus, vantage) = (
+        Arc::clone(&state.commands),
+        state.events.clone(),
+        vantage.to_string(),
+    );
+    let awaited = probe_id.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(PICKUP_TIMEOUT).await;
+        if queue.is_awaited(&awaited) {
+            queue.answered(&awaited);
+            let message = crate::live::WsOut::ProbeDone {
+                probe_id: awaited.clone(),
+                error: Some(format!("{vantage} did not answer the request")),
+            };
+            if let Ok(json) = serde_json::to_string(&message) {
+                let _ = bus.send(json);
+            }
+        }
+    });
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        serde_json::json!({ "probe_id": probe_id, "rounds": crate::adhoc::ROUNDS }).to_string(),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct CommandsQuery {
+    vantage: String,
+}
+
+/// A satellite's long poll: the traces queued for it, or an empty list
+/// once the wait runs out.
+async fn api_commands(
+    State(state): State<IngestState>,
+    headers: axum::http::HeaderMap,
+    Query(query): Query<CommandsQuery>,
+) -> Response {
+    if !bearer_matches(&headers, &state.token) {
+        return (StatusCode::UNAUTHORIZED, "bad token").into_response();
+    }
+    let vantage = query.vantage.trim();
+    if !valid_vantage(vantage) {
+        return (StatusCode::BAD_REQUEST, "invalid vantage").into_response();
+    }
+    let commands = state
+        .commands
+        .take(vantage, crate::push::COMMAND_WAIT)
+        .await;
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        [(header::CACHE_CONTROL, "no-store")],
+        serde_json::json!({ "commands": commands }).to_string(),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct ResultsBody {
+    vantage: String,
+    probe_id: String,
+    /// The probe messages the satellite published while running the trace.
+    messages: Vec<serde_json::Value>,
+}
+
+/// A satellite's answer to a requested trace. Its messages are published
+/// as they are, with the satellite's name attached, so the UI shows the
+/// trace as coming from it. Nothing is stored.
+async fn api_results(
+    State(state): State<IngestState>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !bearer_matches(&headers, &state.token) {
+        return (StatusCode::UNAUTHORIZED, "bad token").into_response();
+    }
+    let Ok(body) = serde_json::from_slice::<ResultsBody>(&body) else {
+        return (StatusCode::BAD_REQUEST, "malformed body").into_response();
+    };
+    let vantage = body.vantage.trim();
+    if !valid_vantage(vantage) {
+        return (StatusCode::BAD_REQUEST, "invalid vantage").into_response();
+    }
+    if body.messages.len() > 32 {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "too many messages").into_response();
+    }
+    // Only the three probe messages, and only for the trace they answer:
+    // anything else could not be shown, and must not reach the UI.
+    for message in &body.messages {
+        let kind = message.get("type").and_then(serde_json::Value::as_str);
+        let mine = message.get("probe_id") == Some(&serde_json::json!(body.probe_id));
+        if !matches!(kind, Some("probe_started" | "probe_round" | "probe_done")) || !mine {
+            return (StatusCode::BAD_REQUEST, "unexpected message").into_response();
+        }
+    }
+    state.commands.answered(&body.probe_id);
+    let count = body.messages.len();
+    for mut message in body.messages {
+        message["vantage"] = serde_json::Value::String(vantage.to_string());
+        if let Ok(json) = serde_json::to_string(&message) {
+            let _ = state.bus.send(json);
+        }
+    }
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        format!("{{\"published\":{count}}}"),
+    )
+        .into_response()
 }
 
 /// Bearer-token check that does not leak the expected value through
@@ -776,6 +1021,7 @@ mod tests {
             geo: Arc::new((PathBuf::new(), PathBuf::new())),
             ad_hoc: Arc::new(AtomicUsize::new(0)),
             capacity_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            commands: Arc::new(CommandQueue::default()),
             writer: std::sync::mpsc::sync_channel(64).0,
         };
         let router = router(state.clone());
@@ -784,12 +1030,55 @@ mod tests {
 
     /// The ingest listener: token-checked, writer wired.
     fn receiving(token: &str) -> (Router, std::sync::mpsc::Receiver<crate::serve::WriterMsg>) {
+        let (router, rx, _tap, _commands) = receiving_with_bus(token);
+        (router, rx)
+    }
+
+    /// The ingest listener, with its command queue and a tap on the UI's bus.
+    fn receiving_with_bus(
+        token: &str,
+    ) -> (
+        Router,
+        std::sync::mpsc::Receiver<crate::serve::WriterMsg>,
+        broadcast::Receiver<String>,
+        Arc<CommandQueue>,
+    ) {
         let (tx, rx) = std::sync::mpsc::sync_channel(4);
+        let (bus, tap) = broadcast::channel(16);
+        let commands = Arc::new(CommandQueue::default());
         let router = ingest_router(IngestState {
             writer: tx,
             token: token.to_string(),
+            commands: Arc::clone(&commands),
+            bus,
         });
-        (router, rx)
+        (router, rx, tap, commands)
+    }
+
+    fn command(id: &str) -> crate::push::Command {
+        crate::push::Command {
+            id: id.to_string(),
+            host: "192.0.2.1".to_string(),
+            protocol: "icmp".to_string(),
+            port: 0,
+        }
+    }
+
+    fn post(uri: &str, body: String) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .header("authorization", "Bearer secret")
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    async fn text_of(response: axum::response::Response) -> String {
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        String::from_utf8_lossy(&body).into_owned()
     }
 
     fn info(host: &str) -> TargetInfo {
@@ -1521,5 +1810,145 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    /// A queued trace waits for its satellite and is handed over once.
+    #[tokio::test]
+    async fn a_queued_trace_is_handed_to_its_satellite_once() {
+        let queue = Arc::new(CommandQueue::default());
+        let wait = std::time::Duration::from_millis(30);
+        assert!(
+            queue.take("server", wait).await.is_empty(),
+            "nothing queued"
+        );
+
+        queue.enqueue("server", command("remote-1"));
+        assert!(queue.is_awaited("remote-1"));
+        let commands = queue.take("server", wait).await;
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].host, "192.0.2.1");
+        assert!(
+            queue.take("server", wait).await.is_empty(),
+            "handed over once"
+        );
+        queue.answered("remote-1");
+        assert!(!queue.is_awaited("remote-1"));
+    }
+
+    /// The ingest listener hands a satellite the traces queued for it behind
+    /// the token, and publishes the trace it sends back under its name.
+    #[tokio::test]
+    async fn the_ingest_listener_carries_requested_traces_both_ways() {
+        let (router, _rx, mut tap, commands) = receiving_with_bus("secret");
+        commands.enqueue("server", command("remote-7"));
+
+        // no token: refused without waiting
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/commands?vantage=server")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/commands?vantage=server")
+                    .header("authorization", "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(text_of(response).await.contains(r#""id":"remote-7""#));
+
+        // the satellite's answer reaches the UI's bus with its name attached
+        let results = serde_json::json!({
+            "vantage": "server",
+            "probe_id": "remote-7",
+            "messages": [
+                { "type": "probe_started", "probe_id": "remote-7", "host": "192.0.2.1",
+                  "addr": "192.0.2.1", "protocol": "icmp", "port": 0, "rounds": 10 },
+                { "type": "probe_done", "probe_id": "remote-7", "error": null }
+            ]
+        })
+        .to_string();
+        let response = router
+            .clone()
+            .oneshot(post("/api/results", results))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!commands.is_awaited("remote-7"), "the satellite answered");
+        let first = tap.try_recv().expect("published on the UI bus");
+        assert!(
+            first.contains(r#""type":"probe_started""#) && first.contains(r#""vantage":"server""#),
+            "{first}"
+        );
+        assert!(
+            tap.try_recv()
+                .expect("done follows")
+                .contains(r#""type":"probe_done""#)
+        );
+
+        // anything but this trace's own probe messages is refused
+        for message in [
+            serde_json::json!({ "type": "event", "probe_id": "remote-7" }),
+            serde_json::json!({ "type": "probe_round", "probe_id": "another-trace" }),
+        ] {
+            let body = serde_json::json!({
+                "vantage": "server", "probe_id": "remote-7", "messages": [message]
+            })
+            .to_string();
+            let response = router
+                .clone()
+                .oneshot(post("/api/results", body))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{message}");
+        }
+    }
+
+    /// The probe endpoint delegates a trace to a satellite by queueing it;
+    /// the probe id it hands back is the command id.
+    #[tokio::test]
+    async fn api_probe_queues_a_trace_for_a_satellite() {
+        let (state, router) = state();
+        let response = router
+            .clone()
+            .oneshot(post(
+                "/api/probe",
+                r#"{"host":"192.0.2.1","vantage":"server"}"#.to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let started: serde_json::Value = serde_json::from_str(&text_of(response).await).unwrap();
+        let id = started["probe_id"].as_str().unwrap();
+        assert!(id.starts_with("remote-"), "{id}");
+        let commands = state
+            .commands
+            .take("server", std::time::Duration::from_secs(1))
+            .await;
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].id, id);
+        assert_eq!(commands[0].host, "192.0.2.1");
+
+        // this instance's own vantage is not a satellite
+        let response = router
+            .oneshot(post(
+                "/api/probe",
+                r#"{"host":"192.0.2.1","vantage":"desk"}"#.to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 }

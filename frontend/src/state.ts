@@ -19,6 +19,8 @@ export interface RunningProbe {
   addr: string;
   protocol: string;
   port: number;
+  /** The satellite running it, for a trace the central delegated. */
+  vantage?: string | null;
   rounds: Round[];
   expectedRounds: number;
   error?: string;
@@ -89,6 +91,7 @@ class Store {
       addr: message.addr,
       protocol: message.protocol,
       port: message.port,
+      vantage: message.vantage ?? null,
       rounds: [],
       expectedRounds: message.rounds,
       done: false,

@@ -1,4 +1,5 @@
 mod adhoc;
+mod allowlist;
 mod analyze;
 mod capacity;
 mod config;

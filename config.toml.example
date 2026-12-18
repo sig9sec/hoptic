@@ -52,6 +52,13 @@
 # [push]
 # url = "http://central-host:7701"
 # token = "shared-secret"
+# Also run traces the central instance asks for, which is how it sees the
+# path from this network toward a host. Only hosts whose addresses all fall
+# inside `allow` are traced, so a compromised central cannot turn this
+# machine into a probe for arbitrary hosts.
+# [push.remote]
+# enabled = true
+# allow = ["203.0.113.5", "192.168.0.0/16"]
 
 # Accept rounds from satellites (central side). `listen` is a second
 # listener, separate from the web UI, that answers one route only:

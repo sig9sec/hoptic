@@ -34,6 +34,8 @@ pub struct ProbeRequest {
     /// icmp, tcp, or udp.
     pub protocol: Option<String>,
     pub port: Option<u16>,
+    /// Satellite vantage to run the trace on; absent means here.
+    pub vantage: Option<String>,
 }
 
 impl ProbeRequest {
@@ -113,7 +115,10 @@ pub fn spawn(
     Ok(probe_id)
 }
 
-fn run_probe(
+/// Run the probe, publishing its messages on `bus`. The caller chooses
+/// where that bus goes: the UI's for a local probe, a forwarding loop for
+/// one the central instance asked for.
+pub(crate) fn run_probe(
     probe_id: &str,
     host: &str,
     protocol: ProbeProtocol,
@@ -136,6 +141,7 @@ fn run_probe(
             protocol: protocol.as_str().to_string(),
             port: target_port,
             rounds: ROUNDS,
+            vantage: None,
         },
     );
     let started = std::time::Instant::now();

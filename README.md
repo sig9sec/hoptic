@@ -75,6 +75,11 @@ and whether an outage is on your side or the target's.
   heatmap, map, replay, charts, metrics - and the map overlays every
   vantage's current path for the selected host. Analysis stays on the
   satellite: events fire where the target is configured.
+- **The reverse path.** A satellite that enables `[push.remote]` also runs
+  traces the central instance asks for. In the central's probe view, pick
+  "from `<satellite>`" to trace a host from that network: the path the
+  central itself can never see. The satellite traces only hosts whose
+  addresses all fall inside its `allow` list.
 - When the selected vantage cannot reach a destination, the header says
   what the other vantages measuring it see. Reached from the server means
   the problem is on this vantage's side; missed from both means the
