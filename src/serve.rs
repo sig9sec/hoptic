@@ -834,6 +834,15 @@ fn probe_loop(
     // Probe failures are reported to the analyzer at most once per round
     // duration, so k consecutive reports mean the same wall time as k
     // consecutive rounds for every round-based detector.
+    // A failure that repeats every round is logged once, until its message
+    // changes: a name with no IPv6 route must not fill the log.
+    let mut logged_failure = None::<String>;
+    let mut log_failure = |message: &str| {
+        if logged_failure.as_deref() != Some(message) {
+            logged_failure = Some(message.to_string());
+            tracing::warn!(target = %spec.host, "{message}");
+        }
+    };
     let mut last_failure_report = Instant::now() - spec.round_duration;
     let mut report_failure = |reason: String| {
         if last_failure_report.elapsed() >= spec.round_duration {
@@ -854,8 +863,9 @@ fn probe_loop(
         let addr = match resolve::resolve(&spec.host, spec.family) {
             Ok(addr) => addr,
             Err(err) => {
-                tracing::warn!(target = %spec.host, "resolve failed: {err}");
-                report_failure(format!("resolve failed: {err}"));
+                let reason = format!("resolve failed: {err}");
+                log_failure(&reason);
+                report_failure(reason);
                 if !sleep_interruptible(&global_stop, &local_stop, Duration::from_secs(5)) {
                     break;
                 }
@@ -930,8 +940,9 @@ fn probe_loop(
                 global_stop.store(true, Ordering::Relaxed);
                 break;
             }
-            tracing::warn!(target = %spec.host, "probe failed: {err}");
-            report_failure(err.to_string());
+            let reason = err.to_string();
+            log_failure(&format!("probe failed: {reason}"));
+            report_failure(reason);
             if !sleep_interruptible(&global_stop, &local_stop, Duration::from_secs(5)) {
                 break;
             }
