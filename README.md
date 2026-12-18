@@ -98,6 +98,12 @@ Events can reach you outside the browser. All channels are configured in
   `bearer_token`.
 - **ntfy** (`[notify.ntfy]`): pushes to a `topic` on ntfy.sh or your own
   server, with severity mapped to ntfy priority.
+- **Daily summary** (`[notify.daily]`, off by default): once a day at a
+  local time, one message with a line per target: how many rounds reached
+  the destination, the 95th percentile latency, and the route changes,
+  latency anomalies, outages and probe failures of the last 24 hours. It
+  goes to every enabled channel whatever its `min_severity`, since you
+  asked for it, with the worst severity of the day as its priority.
 
 Notifications are best-effort and never delay round storage.
 

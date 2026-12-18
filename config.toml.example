@@ -38,6 +38,13 @@
 # url = "https://ntfy.sh"   # or your own server
 # min_severity = "warning"
 
+# One summary a day through every enabled channel above, whatever their
+# minimum severity: what each target did over the last 24 hours. Off by
+# default; `at` is a local time of day.
+# [notify.daily]
+# enabled = true
+# at = "07:00"
+
 # MaxMind account id and license key. Both are required to download GeoLite2.
 # Without this section, hoptic still records paths and reverse DNS.
 # [geo]

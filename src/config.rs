@@ -360,6 +360,12 @@ fn build_notify(notify: Option<FileNotify>) -> anyhow::Result<crate::notify::Not
     let Some(notify) = notify else {
         return Ok(config);
     };
+    if let Some(daily) = &notify.daily {
+        config.daily.enabled = daily.enabled.unwrap_or(false);
+        if let Some(raw) = daily.at.as_deref() {
+            config.daily.at = parse_clock(raw, "notify.daily.at")?;
+        }
+    }
     if let Some(local) = notify.local {
         if let Some(enabled) = local.enabled {
             config.local.enabled = enabled;
@@ -395,6 +401,20 @@ fn build_notify(notify: Option<FileNotify>) -> anyhow::Result<crate::notify::Not
         }
     }
     Ok(config)
+}
+
+/// `HH:MM`: the local time of day something happens.
+fn parse_clock(raw: &str, field: &str) -> anyhow::Result<(u8, u8)> {
+    let not_a_time = || anyhow::anyhow!("{field} {raw:?} is not a time of day like \"07:30\"");
+    let Some((hour, minute)) = raw.trim().split_once(':') else {
+        return Err(not_a_time());
+    };
+    let hour = hour.trim().parse::<u8>().map_err(|_| not_a_time())?;
+    let minute = minute.trim().parse::<u8>().map_err(|_| not_a_time())?;
+    if hour > 23 || minute > 59 {
+        return Err(not_a_time());
+    }
+    Ok((hour, minute))
 }
 
 fn parse_severity(raw: &str, field: &str) -> anyhow::Result<Severity> {
@@ -644,6 +664,15 @@ struct FileNotify {
     local: Option<FileNotifyLocal>,
     webhook: Option<FileNotifyWebhook>,
     ntfy: Option<FileNotifyNtfy>,
+    daily: Option<FileNotifyDaily>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileNotifyDaily {
+    enabled: Option<bool>,
+    /// Local time of day, `HH:MM`.
+    at: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1176,6 +1205,39 @@ allow = [\"10.0.0.0/8\"]
                 "[push]\nurl = \"http://central:7701\"\ntoken = \"secret\"\n[push.remote]\nenabled = true\n{allow}[[targets]]\nhost = \"1.1.1.1\"\n"
             );
             assert!(parse(&text).is_err(), "{text}");
+        }
+    }
+
+    /// The daily summary is opt-in, at a local time of day.
+    #[test]
+    fn the_daily_summary_is_opt_in_at_a_local_time() {
+        let config = parse(
+            r#"
+            [[targets]]
+            host = "1.1.1.1"
+            "#,
+        )
+        .unwrap();
+        assert!(!config.notify.daily.enabled);
+        assert_eq!(config.notify.daily.at, (7, 0));
+
+        let config = parse(
+            r#"
+            [notify.daily]
+            enabled = true
+            at = "08:30"
+            [[targets]]
+            host = "1.1.1.1"
+            "#,
+        )
+        .unwrap();
+        assert!(config.notify.daily.enabled);
+        assert_eq!(config.notify.daily.at, (8, 30));
+
+        for at in ["25:00", "08:60", "8", "0830"] {
+            let text = format!("[notify.daily]\nat = \"{at}\"\n[[targets]]\nhost = \"1.1.1.1\"\n");
+            let err = parse(&text).unwrap_err().to_string();
+            assert!(err.contains("notify.daily.at"), "{at}: {err}");
         }
     }
 }

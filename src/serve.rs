@@ -162,6 +162,7 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
     let writer_live = Arc::clone(&live);
     let analyze_rounds = config.analyze.consecutive_rounds;
     let notify_tx = crate::notify::spawn(config.notify.clone());
+    let config_notify_daily = config.notify.daily;
     let writer = thread::Builder::new()
         .name("hoptic-store".to_string())
         .spawn(move || {
@@ -177,6 +178,7 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
                 events,
                 analyze_rounds,
                 notify_tx,
+                config_notify_daily,
                 vantage,
                 push_tx,
             )
@@ -325,12 +327,14 @@ fn writer_loop(
     events: broadcast::Sender<String>,
     analyze_rounds: usize,
     notify: Option<SyncSender<Notice>>,
+    daily: crate::daily::DailyConfig,
     vantage: String,
     push: Option<SyncSender<crate::push::PushItem>>,
 ) -> anyhow::Result<()> {
     let mut enricher = Enricher::open_with_ixp(&city_path, &asn_path, &data_dir);
     let mut analyzer = Analyzer::new(analyze_rounds);
     let mut last_maintain = Instant::now();
+    let mut summary = crate::daily::Daily::new(daily, crate::live::now_ms());
     if let Err(err) = store.maintain(crate::live::now_ms(), retention) {
         tracing::error!("retention failed: {err}");
     }
@@ -365,6 +369,12 @@ fn writer_loop(
             ),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if let Some(notice) = summary.due(crate::live::now_ms(), &store, &vantage)
+            && let Some(tx) = &notify
+        {
+            tracing::info!("daily summary sent to the notification channels");
+            let _ = tx.try_send(notice);
         }
         if last_maintain.elapsed() >= Duration::from_secs(10 * 60) {
             if let Err(err) = store.maintain(crate::live::now_ms(), retention) {
@@ -711,6 +721,7 @@ fn dispatch_events(
                         host: host.to_string(),
                         message: event.message.clone(),
                         at_ms,
+                        unfiltered: false,
                     });
                 }
             }

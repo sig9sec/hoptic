@@ -27,6 +27,8 @@ pub struct Notice {
     pub host: String,
     pub message: String,
     pub at_ms: i64,
+    /// Sent by every enabled channel, whatever its minimum severity.
+    pub unfiltered: bool,
 }
 
 /// The configured notification channels.
@@ -35,6 +37,7 @@ pub struct NotifyConfig {
     pub local: LocalConfig,
     pub webhook: WebhookConfig,
     pub ntfy: NtfyConfig,
+    pub daily: crate::daily::DailyConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +84,7 @@ impl Default for NotifyConfig {
                 topic: String::new(),
                 min_severity: Severity::Warning,
             },
+            daily: crate::daily::DailyConfig::default(),
         }
     }
 }
@@ -113,13 +117,16 @@ pub fn spawn(config: NotifyConfig) -> Option<SyncSender<Notice>> {
         .name("hoptic-notify".to_string())
         .spawn(move || {
             for notice in rx {
-                if local_available && notice.severity >= config.local.min_severity {
+                // An unfiltered notice (the daily summary) was asked for by
+                // name, so no minimum severity applies to it.
+                let wanted = |minimum| notice.unfiltered || notice.severity >= minimum;
+                if local_available && wanted(config.local.min_severity) {
                     notify_local(&notice);
                 }
-                if config.webhook.enabled && notice.severity >= config.webhook.min_severity {
+                if config.webhook.enabled && wanted(config.webhook.min_severity) {
                     notify_webhook(&config.webhook, &notice);
                 }
-                if config.ntfy.enabled && notice.severity >= config.ntfy.min_severity {
+                if config.ntfy.enabled && wanted(config.ntfy.min_severity) {
                     notify_ntfy(&config.ntfy, &notice);
                 }
             }

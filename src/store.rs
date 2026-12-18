@@ -79,6 +79,26 @@ pub struct RouteRun {
     pub hop_count: u8,
 }
 
+/// What one target did over a window, for the daily summary.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TargetDay {
+    pub host: String,
+    pub protocol: String,
+    pub port: u16,
+    pub family: String,
+    pub rounds: i64,
+    /// Rounds in which the destination answered.
+    pub reached: i64,
+    /// 95th percentile of the destination round-trip time.
+    pub p95_us: Option<i64>,
+    pub route_changes: i64,
+    pub latency_anomalies: i64,
+    pub outages: i64,
+    pub probe_failures: i64,
+    /// The worst severity among those events.
+    pub worst: Option<crate::analyze::Severity>,
+}
+
 /// One hourly aggregate of one hop address, for the long-term charts.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct HopSeriesPoint {
@@ -438,6 +458,94 @@ impl Store {
             .context("load capacity runs")?;
         rows.reverse();
         Ok(rows)
+    }
+
+    /// What every target of a vantage did since `since_ms`: rounds,
+    /// destination latency and the events that count. Targets without a
+    /// round in the window are left out.
+    pub fn day_summary(&self, vantage: &str, since_ms: i64) -> anyhow::Result<Vec<TargetDay>> {
+        let targets = {
+            let mut stmt = self.conn.prepare(
+                "SELECT t.id, t.host, t.protocol, t.port, t.family FROM targets t
+                 WHERE t.vantage = ?1 AND EXISTS (
+                     SELECT 1 FROM rounds r
+                     WHERE r.target_id = t.id AND r.completed_at >= ?2)
+                 ORDER BY t.id",
+            )?;
+            stmt.query_map(params![vantage, since_ms], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, u16>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()
+            .context("load the day's targets")?
+        };
+        // A round reached the destination when any of its hops says so;
+        // the stored reason only tells why the round ended.
+        let mut rounds_stmt = self.conn.prepare(
+            "SELECT COUNT(*), SUM(EXISTS (
+                 SELECT 1 FROM hops h WHERE h.round_id = r.id AND h.destination = 1))
+             FROM rounds r WHERE r.target_id = ?1 AND r.completed_at >= ?2",
+        )?;
+        let mut rtt_stmt = self.conn.prepare(
+            "SELECT h.rtt_us FROM rounds r JOIN hops h ON h.round_id = r.id
+             WHERE r.target_id = ?1 AND r.completed_at >= ?2
+               AND h.destination = 1 AND h.rtt_us IS NOT NULL",
+        )?;
+        let mut events_stmt = self.conn.prepare(
+            "SELECT e.kind, e.severity FROM events e
+             WHERE e.target_id = ?1 AND e.at >= ?2",
+        )?;
+        let mut days = Vec::with_capacity(targets.len());
+        for (id, host, protocol, port, family) in targets {
+            let (rounds, reached): (i64, Option<i64>) = rounds_stmt
+                .query_row(params![id, since_ms], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            let mut rtts: Vec<i64> = rtt_stmt
+                .query_map(params![id, since_ms], |row| row.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rtts.sort_unstable();
+            let mut day = TargetDay {
+                host,
+                protocol,
+                port,
+                family,
+                rounds,
+                reached: reached.unwrap_or(0),
+                p95_us: percentile(&rtts, 0.95),
+                route_changes: 0,
+                latency_anomalies: 0,
+                outages: 0,
+                probe_failures: 0,
+                worst: None,
+            };
+            let events = events_stmt
+                .query_map(params![id, since_ms], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (kind, severity) in events {
+                match kind.as_str() {
+                    "route_change_ip" | "route_change_asn" => day.route_changes += 1,
+                    "latency_anomaly" => day.latency_anomalies += 1,
+                    "unreachable" => day.outages += 1,
+                    "probe_failed" => day.probe_failures += 1,
+                    // Recoveries, learned hops and rate-limit notices are
+                    // context for one of the above, not events of their own.
+                    _ => {}
+                }
+                let severity = crate::analyze::Severity::parse(&severity)
+                    .unwrap_or(crate::analyze::Severity::Info);
+                if day.worst.is_none_or(|worst| severity > worst) {
+                    day.worst = Some(severity);
+                }
+            }
+            days.push(day);
+        }
+        Ok(days)
     }
 
     /// Consecutive runs of the same route, newest last: the material for
@@ -1650,5 +1758,83 @@ mod tests {
         let rest = store.events_before(Some(older[1].id), 2).unwrap();
         assert_eq!(ids(rest.clone()), [1], "a short page is the end");
         assert!(store.events_before(Some(rest[0].id), 2).unwrap().is_empty());
+    }
+
+    /// The daily summary counts, per target, the rounds, the destination
+    /// latency and the events that matter in the window.
+    #[test]
+    fn day_summary_counts_rounds_latency_and_events_per_target() {
+        use crate::analyze::{NewEvent, Severity};
+        let mut store = Store::open_in_memory().unwrap();
+        // three rounds: two reach the destination (10 ms and 30 ms), one
+        // does not
+        for (at, reached) in [(1_000, true), (2_000, true), (3_000, false)] {
+            let rtt = if at == 2_000 { 30 } else { 10 };
+            let hop = HopSample {
+                destination: reached,
+                ..hop(1, Some(addr([1, 1, 1, 1])), Some(rtt))
+            };
+            store
+                .insert_round(&completed(at, vec![hop], vec![enrichment(None)]))
+                .unwrap();
+        }
+        let event = |severity, kind: &'static str| NewEvent {
+            severity,
+            kind,
+            message: kind.to_string(),
+            detail: None,
+        };
+        for (severity, kind) in [
+            (Severity::Warning, "route_change_ip"),
+            (Severity::Critical, "unreachable"),
+            (Severity::Info, "reachable"),
+            (Severity::Info, "icmp_rate_limited"),
+        ] {
+            store
+                .insert_event(
+                    VANTAGE,
+                    "1.1.1.1",
+                    "icmp",
+                    0,
+                    "auto",
+                    &event(severity, kind),
+                    1_500,
+                )
+                .unwrap();
+        }
+        store
+            .insert_event(
+                VANTAGE,
+                "8.8.8.8",
+                "icmp",
+                0,
+                "auto",
+                &event(Severity::Info, "hop_learned"),
+                1_500,
+            )
+            .unwrap();
+
+        let days = store.day_summary(VANTAGE, 0).unwrap();
+        assert_eq!(
+            days.len(),
+            1,
+            "a target without rounds in the window is left out"
+        );
+        let day = &days[0];
+        assert_eq!(day.host, "1.1.1.1");
+        assert_eq!((day.rounds, day.reached), (3, 2));
+        assert_eq!(day.p95_us, Some(30_000));
+        assert_eq!(
+            (
+                day.route_changes,
+                day.latency_anomalies,
+                day.outages,
+                day.probe_failures
+            ),
+            (1, 0, 1, 0),
+            "recoveries and rate-limit notices are not counted"
+        );
+        assert_eq!(day.worst, Some(Severity::Critical));
+        assert!(store.day_summary(VANTAGE, 5_000).unwrap().is_empty());
     }
 }

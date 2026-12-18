@@ -444,6 +444,13 @@ Each milestone ends with something runnable and manually verifiable.
   central publishes under the satellite's name. The satellite traces only
   hosts whose resolved addresses all fall in its `allow` networks
   (`src/allowlist.rs`). Nothing is stored.)
+- A daily summary notification (done in 2026-12: `[notify.daily]` sends
+  one message a day at a local time through every enabled channel,
+  unfiltered by `min_severity`: per target the rounds that reached the
+  destination, the p95 latency and the route changes, latency anomalies,
+  outages and probe failures of the last 24 hours. The writer thread
+  computes it from the store; nothing is persisted, and a restart after
+  the day's time waits for the next day, so it is never sent twice.)
 - RIPE Atlas integration for external vantage points.
 - Path MTU detection (tracepath-style). (done in 2026-11: probe view and
   `hoptic mtu`)

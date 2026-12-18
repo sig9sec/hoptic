@@ -3,6 +3,7 @@ mod allowlist;
 mod analyze;
 mod capacity;
 mod config;
+mod daily;
 mod duration;
 mod enrich;
 mod geo;
