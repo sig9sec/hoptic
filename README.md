@@ -75,6 +75,10 @@ and whether an outage is on your side or the target's.
   heatmap, map, replay, charts, metrics - and the map overlays every
   vantage's current path for the selected host. Analysis stays on the
   satellite: events fire where the target is configured.
+- When the selected vantage cannot reach a destination, the header says
+  what the other vantages measuring it see. Reached from the server means
+  the problem is on this vantage's side; missed from both means the
+  destination, or something they share, is failing.
 
 ## Notifications
 
@@ -105,7 +109,8 @@ upper bound, which is all a PMTU black hole reveals.
 ## Development
 
 `make check` runs the Rust format check, clippy, and the tests; `make
-frontend-check` type-checks the UI. CI (`.github/workflows/ci.yml`) runs
+frontend-check` type-checks the UI and `make frontend-test` runs its unit
+tests. CI (`.github/workflows/ci.yml`) runs
 both on every push, audits the Rust and npm dependencies, and builds the
 release binary with the UI embedded as an artifact. The artifact arrives
 without its file capability, so run `setcap` on it before starting it.

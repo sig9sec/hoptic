@@ -3,7 +3,7 @@ DEBUG_BIN := target/debug/hoptic
 FRONTEND := frontend
 PREFIX := $(HOME)/.local
 
-.PHONY: all build release setcap setcap-debug check test fmt clippy clean frontend frontend-dev frontend-check install
+.PHONY: all build release setcap setcap-debug check test fmt clippy clean frontend frontend-dev frontend-check frontend-test install
 
 all: build
 
@@ -28,6 +28,9 @@ frontend-dev:
 
 frontend-check:
 	cd $(FRONTEND) && npm run check
+
+frontend-test:
+	cd $(FRONTEND) && npm test
 
 # Grant CAP_NET_RAW to the binary so it can send raw probes without root.
 # Must be re-run after every rebuild: a rebuild writes a new file and the

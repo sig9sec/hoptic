@@ -142,6 +142,12 @@ body {
   font-size: 13px;
 }
 
+/* what the other vantages see while this one cannot reach the target */
+#target-header p.comparison {
+  margin-top: -12px;
+  color: var(--red);
+}
+
 /* view switcher */
 
 #view-switch {

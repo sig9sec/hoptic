@@ -423,6 +423,10 @@ Each milestone ends with something runnable and manually verifiable.
   exchange LAN prefix are labeled with the exchange name - geo tooltip in
   the table and map node hover - from a locally cached, weekly-refreshed
   anonymous API dump; no key, no runtime dependency on their service)
+- Outage attribution across vantages (done in 2026-12: when the selected
+  vantage cannot reach a destination, the header states what the other
+  vantages measuring it see. A pure function over the live snapshot,
+  `frontend/src/compare.ts`, unit-tested with node:test)
 - RIPE Atlas integration for external vantage points.
 - Path MTU detection (tracepath-style). (done in 2026-11: probe view and
   `hoptic mtu`)

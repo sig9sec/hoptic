@@ -6,6 +6,7 @@ import { renderHeatmap } from "./heatmap";
 import { renderFeed } from "./events";
 import { renderStrip, createCharts } from "./charts";
 import type { MapHandle } from "./map";
+import { compare, comparisonText } from "./compare";
 import { ClientTarget, connect, store } from "./state";
 import { renderTable } from "./table";
 import { Round } from "./types";
@@ -397,6 +398,15 @@ function renderHeader(target: ClientTarget): void {
   const p = document.createElement("p");
   p.textContent = parts.join(" - ");
   targetHeader.replaceChildren(h1, p);
+  // When the destination is not reached here, say what the other vantages
+  // see: that is what tells this side's failure from the target's.
+  const comparison = compare(target, otherVantages(target));
+  if (comparison) {
+    const note = document.createElement("p");
+    note.className = "comparison";
+    note.textContent = comparisonText(target.vantage, comparison);
+    targetHeader.append(note);
+  }
 }
 
 function secondsAgo(atMs: number): string {
