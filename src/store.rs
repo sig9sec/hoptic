@@ -361,6 +361,67 @@ impl Store {
         rows.collect::<Result<Vec<_>, _>>().context("load events")
     }
 
+    /// Store one finished line capacity test.
+    pub fn insert_capacity(
+        &mut self,
+        run: &crate::capacity::CapacityResult,
+    ) -> anyhow::Result<i64> {
+        self.conn
+            .execute(
+                "INSERT INTO capacity_runs (
+                    vantage, at, server, download_bps, upload_bps, probe_host,
+                    idle_rtt_us, download_rtt_us, upload_rtt_us
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    run.vantage,
+                    run.at_ms,
+                    run.server,
+                    run.download_bps,
+                    run.upload_bps,
+                    run.probe_host,
+                    run.idle_rtt_us,
+                    run.download_rtt_us,
+                    run.upload_rtt_us
+                ],
+            )
+            .context("store capacity run")?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Past capacity tests of a vantage, oldest first.
+    pub fn recent_capacity(
+        &self,
+        vantage: &str,
+        limit: usize,
+    ) -> anyhow::Result<Vec<crate::capacity::CapacityResult>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT vantage, at, server, download_bps, upload_bps, probe_host,
+                    idle_rtt_us, download_rtt_us, upload_rtt_us
+             FROM capacity_runs WHERE vantage = ?1 ORDER BY id DESC LIMIT ?2",
+        )?;
+        let mut rows = stmt
+            .query_map(
+                params![vantage, i64::try_from(limit).unwrap_or(i64::MAX)],
+                |row| {
+                    Ok(crate::capacity::CapacityResult {
+                        vantage: row.get(0)?,
+                        at_ms: row.get(1)?,
+                        server: row.get(2)?,
+                        download_bps: row.get(3)?,
+                        upload_bps: row.get(4)?,
+                        probe_host: row.get(5)?,
+                        idle_rtt_us: row.get(6)?,
+                        download_rtt_us: row.get(7)?,
+                        upload_rtt_us: row.get(8)?,
+                    })
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()
+            .context("load capacity runs")?;
+        rows.reverse();
+        Ok(rows)
+    }
+
     /// Consecutive runs of the same route, newest last: the material for
     /// the route history strip. A recurring path appears as separate runs.
     pub fn route_runs(
@@ -896,7 +957,7 @@ const SCHEMA: &str = "
 CREATE TABLE schema_migrations (
     version INTEGER NOT NULL
 );
-INSERT INTO schema_migrations (version) VALUES (4);
+INSERT INTO schema_migrations (version) VALUES (5);
 
 CREATE TABLE targets (
     id INTEGER PRIMARY KEY,
@@ -965,6 +1026,19 @@ CREATE TABLE agg_hourly (
     PRIMARY KEY (target_id, addr, hour)
 );
 
+CREATE TABLE capacity_runs (
+    id INTEGER PRIMARY KEY,
+    vantage TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    server TEXT NOT NULL,
+    download_bps INTEGER NOT NULL,
+    upload_bps INTEGER NOT NULL,
+    probe_host TEXT,
+    idle_rtt_us INTEGER,
+    download_rtt_us INTEGER,
+    upload_rtt_us INTEGER
+);
+
 CREATE TABLE rolled_hours (
     target_id INTEGER NOT NULL REFERENCES targets(id),
     hour INTEGER NOT NULL,
@@ -975,7 +1049,7 @@ CREATE TABLE rolled_hours (
 /// Current schema version. Before the first public release a schema
 /// change edits SCHEMA and bumps this number; older databases are
 /// rejected (see `migrate`), not migrated.
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 #[cfg(test)]
 mod tests {
@@ -1500,5 +1574,35 @@ mod tests {
                 .is_empty(),
             "auto is a third identity, not a wildcard"
         );
+    }
+
+    /// Capacity tests round-trip with their vantage, oldest first.
+    #[test]
+    fn capacity_runs_round_trip() {
+        let mut store = Store::open_in_memory().unwrap();
+        for at_ms in [1_000, 2_000] {
+            store
+                .insert_capacity(&crate::capacity::CapacityResult {
+                    vantage: VANTAGE.to_string(),
+                    at_ms,
+                    server: "speed.cloudflare.com".to_string(),
+                    download_bps: 100,
+                    upload_bps: 50,
+                    probe_host: Some("1.1.1.1".to_string()),
+                    idle_rtt_us: Some(1_000),
+                    download_rtt_us: Some(2_000),
+                    upload_rtt_us: None,
+                })
+                .unwrap();
+        }
+        let runs = store.recent_capacity(VANTAGE, 10).unwrap();
+        assert_eq!(
+            runs.iter().map(|run| run.at_ms).collect::<Vec<_>>(),
+            [1_000, 2_000],
+            "oldest first"
+        );
+        assert_eq!(runs[1].upload_bps, 50);
+        assert_eq!(runs[1].upload_rtt_us, None);
+        assert!(store.recent_capacity("sat", 10).unwrap().is_empty());
     }
 }

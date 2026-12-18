@@ -1,5 +1,6 @@
 mod adhoc;
 mod analyze;
+mod capacity;
 mod config;
 mod duration;
 mod enrich;

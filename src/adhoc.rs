@@ -26,7 +26,7 @@ use crate::serve::RoundReport;
 pub const ROUNDS: usize = 10;
 
 /// Concurrent ad-hoc probes allowed.
-const MAX_CONCURRENT: usize = 2;
+pub(crate) const MAX_CONCURRENT: usize = 2;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ProbeRequest {

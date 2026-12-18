@@ -84,6 +84,10 @@ pub struct NewEvent {
 pub struct Analyzer {
     consecutive: usize,
     targets: HashMap<String, TargetState>,
+    /// Rounds completing up to this unix millisecond are not analyzed: a
+    /// capacity test is loading the line, and the latency rise is the
+    /// point of the test rather than an anomaly.
+    load_until_ms: Option<i64>,
 }
 
 impl Analyzer {
@@ -93,7 +97,13 @@ impl Analyzer {
         Self {
             consecutive: consecutive.max(1),
             targets: HashMap::new(),
+            load_until_ms: None,
         }
+    }
+
+    /// Pause or resume analysis: `Some(until_ms)` holds it for a load test.
+    pub fn set_load_window(&mut self, until_ms: Option<i64>) {
+        self.load_until_ms = until_ms;
     }
 
     /// Drop the state of targets that are no longer configured (SIGHUP).
@@ -148,6 +158,18 @@ impl Analyzer {
             if let Some(event) = recovered {
                 events.push(event);
             }
+        }
+        // A round measured under a synthetic load is stored but not
+        // analyzed. The window ends by itself once that time has passed.
+        if let Some(until) = self.load_until_ms {
+            let at_ms = _completed_at
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|since| since.as_millis() as i64)
+                .unwrap_or(i64::MAX);
+            if at_ms <= until {
+                return events;
+            }
+            self.load_until_ms = None;
         }
         events.extend(route_events(state, host, round, enrichment, consecutive));
         events.extend(latency_events(state, host, round, consecutive));
@@ -1080,5 +1102,32 @@ mod tests {
                 "a cold hop must not alert: {events:?}"
             );
         }
+    }
+
+    /// A capacity test loads the line on purpose, so the latency rise it
+    /// causes is not an event: rounds inside the window are not analyzed.
+    #[test]
+    fn rounds_inside_a_load_window_are_not_analyzed() {
+        let mut an = analyzer();
+        let asns = [Some(100), Some(200)];
+        let black = [(Some(ip(A)), Some(10.0)), (None, None)];
+        let an_hour_ahead = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+            + 3_600_000;
+        an.set_load_window(Some(an_hour_ahead));
+        for _ in 0..(K + 2) {
+            assert!(feed(&mut an, &black, &asns, false).is_empty());
+        }
+        // the window closes: counting starts from here, not from the
+        // rounds it covered
+        an.set_load_window(None);
+        for _ in 0..(K - 1) {
+            assert!(feed(&mut an, &black, &asns, false).is_empty());
+        }
+        let events = feed(&mut an, &black, &asns, false);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].kind, "unreachable");
     }
 }

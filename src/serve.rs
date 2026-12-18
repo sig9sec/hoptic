@@ -50,6 +50,13 @@ pub(crate) enum WriterMsg {
     /// Rounds received from a satellite, on their way to the store and
     /// the live view. Analysis stays on the satellite.
     Ingest(Vec<crate::push::PushItem>),
+    /// Pause analysis until this unix millisecond (`None` resumes it):
+    /// a capacity test is loading the line.
+    Load {
+        until_ms: Option<i64>,
+    },
+    /// A finished capacity test, to store and publish.
+    Capacity(Box<crate::capacity::CapacityResult>),
 }
 
 impl std::fmt::Debug for WriterMsg {
@@ -61,6 +68,11 @@ impl std::fmt::Debug for WriterMsg {
                 f.debug_tuple("ProbeFailed").field(&failure.host).finish()
             }
             Self::Ingest(items) => f.debug_tuple("Ingest").field(&items.len()).finish(),
+            Self::Load { until_ms } => f.debug_tuple("Load").field(until_ms).finish(),
+            Self::Capacity(result) => f
+                .debug_tuple("Capacity")
+                .field(&result.download_bps)
+                .finish(),
         }
     }
 }
@@ -116,6 +128,7 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
         events.clone(),
         Arc::new(Mutex::new(read_store)),
         Arc::new((config.city_db(), config.asn_db())),
+        writer_tx.clone(),
         config.receive.clone().map(|receive| {
             (
                 receive.listen,
@@ -210,6 +223,7 @@ fn spawn_web(
     events: broadcast::Sender<String>,
     read: Arc<Mutex<Store>>,
     geo: Arc<(std::path::PathBuf, std::path::PathBuf)>,
+    writer: SyncSender<WriterMsg>,
     ingest: Option<(std::net::SocketAddr, crate::web::IngestState)>,
 ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -237,6 +251,7 @@ fn spawn_web(
         read,
         geo,
         ad_hoc: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        writer,
     });
     let server = runtime.spawn(async move {
         let ui = async {
@@ -368,6 +383,19 @@ fn apply_writer_msg(
         WriterMsg::Ingest(items) => {
             for item in items {
                 ingest_round(store, live, events, item);
+            }
+        }
+        WriterMsg::Load { until_ms } => analyzer.set_load_window(until_ms),
+        WriterMsg::Capacity(result) => {
+            if let Err(err) = store.insert_capacity(&result) {
+                tracing::warn!("capacity result not stored: {err}");
+            }
+            let message = WsOut::Capacity {
+                result: Some(*result),
+                error: None,
+            };
+            if let Ok(json) = serde_json::to_string(&message) {
+                publish(events, json);
             }
         }
         WriterMsg::ProbeFailed(failure) => {
@@ -1529,6 +1557,7 @@ mod tests {
             broadcast::channel(8).0,
             Arc::new(Mutex::new(Store::open_in_memory().unwrap())),
             Arc::new((std::path::PathBuf::new(), std::path::PathBuf::new())),
+            mpsc::sync_channel(64).0,
             Some((
                 ingest,
                 crate::web::IngestState {
@@ -1568,5 +1597,47 @@ mod tests {
             Ok(WriterMsg::Ingest(items)) if items.is_empty()
         ));
         server.abort();
+    }
+
+    /// A finished capacity test is stored and published on the bus.
+    #[test]
+    fn writer_stores_and_publishes_a_capacity_result() {
+        let mut store = Store::open_in_memory().unwrap();
+        let mut enricher = Enricher::empty();
+        let mut analyzer = Analyzer::new(3);
+        let live = Arc::new(Mutex::new(LiveState::new(VANTAGE)));
+        let (events, mut rx) = broadcast::channel::<String>(4);
+        let result = crate::capacity::CapacityResult {
+            vantage: VANTAGE.to_string(),
+            at_ms: 1_000,
+            server: "speed.cloudflare.com".to_string(),
+            download_bps: 1_000_000,
+            upload_bps: 500_000,
+            probe_host: Some("1.1.1.1".to_string()),
+            idle_rtt_us: Some(1_000),
+            download_rtt_us: Some(2_000),
+            upload_rtt_us: Some(40_000),
+        };
+        for message in [
+            WriterMsg::Load { until_ms: Some(5) },
+            WriterMsg::Capacity(Box::new(result)),
+            WriterMsg::Load { until_ms: None },
+        ] {
+            apply_writer_msg(
+                &mut store,
+                &mut enricher,
+                &mut analyzer,
+                &live,
+                &events,
+                &None,
+                VANTAGE,
+                &None,
+                message,
+            );
+        }
+        let pushed = rx.try_recv().expect("the result is published");
+        assert!(pushed.contains(r#""type":"capacity""#), "{pushed}");
+        assert!(pushed.contains(r#""download_bps":1000000"#), "{pushed}");
+        assert_eq!(store.recent_capacity(VANTAGE, 5).unwrap().len(), 1);
     }
 }

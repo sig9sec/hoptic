@@ -278,6 +278,12 @@ pub enum WsOut {
         probe_id: String,
         error: Option<String>,
     },
+    /// A line capacity test finished on this instance; `error` is set when
+    /// it could not measure.
+    Capacity {
+        result: Option<crate::capacity::CapacityResult>,
+        error: Option<String>,
+    },
 }
 
 /// A target plus its rounds, oldest first.
@@ -312,6 +318,19 @@ struct LiveTarget {
 }
 
 impl LiveState {
+    /// This instance's vantage name.
+    pub fn vantage(&self) -> &str {
+        &self.local_vantage
+    }
+
+    /// The host of the first target this vantage measures itself.
+    pub fn first_local_host(&self) -> Option<String> {
+        self.targets
+            .iter()
+            .find(|target| target.info.vantage == self.local_vantage)
+            .map(|target| target.info.host.clone())
+    }
+
     pub fn new(local_vantage: &str) -> Self {
         Self {
             local_vantage: local_vantage.to_string(),

@@ -35,6 +35,9 @@ pub struct AppState {
     pub read: Arc<Mutex<crate::store::Store>>,
     pub geo: Arc<(PathBuf, PathBuf)>,
     pub ad_hoc: Arc<AtomicUsize>,
+    /// The writer thread's channel: capacity tests tell it to hold its
+    /// analysis while the line is loaded, and hand it their result.
+    pub writer: std::sync::mpsc::SyncSender<crate::serve::WriterMsg>,
 }
 
 /// State of the ingest listener: the only listener a satellite can reach.
@@ -66,6 +69,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/hopseries", get(api_hopseries))
         .route("/api/probe", post(api_probe))
         .route("/api/mtu", post(api_mtu))
+        .route(
+            "/api/capacity",
+            get(api_capacity_history).post(api_capacity_start),
+        )
         .route("/metrics", get(metrics))
         .route("/basemap/world.pmtiles", get(basemap))
         .route("/ws", get(ws_upgrade))
@@ -372,6 +379,104 @@ async fn api_mtu(
 }
 
 #[derive(Debug, Deserialize)]
+struct CapacityRequest {
+    /// Destination the latency probe traces during the test. Defaults to
+    /// the first target of this vantage.
+    host: Option<String>,
+}
+
+/// Start a line capacity test. It saturates the line for about half a
+/// minute, so one runs at a time, under the same guard as ad-hoc probes.
+/// The result arrives on the WebSocket as a `capacity` message.
+async fn api_capacity_start(
+    State(state): State<AppState>,
+    Json(request): Json<CapacityRequest>,
+) -> Response {
+    let host = match request.host {
+        Some(host) => {
+            let probe = crate::adhoc::ProbeRequest {
+                host,
+                protocol: None,
+                port: None,
+            };
+            match probe.validate() {
+                Ok((host, _, _)) => Some(host),
+                Err(message) => return (StatusCode::BAD_REQUEST, message).into_response(),
+            }
+        }
+        None => state
+            .live
+            .lock()
+            .expect("live state poisoned")
+            .first_local_host(),
+    };
+    let Some(host) = host else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "no host given and no local target to default to",
+        )
+            .into_response();
+    };
+    if state
+        .ad_hoc
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        >= crate::adhoc::MAX_CONCURRENT
+    {
+        state
+            .ad_hoc
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        return (StatusCode::TOO_MANY_REQUESTS, "too many probes running").into_response();
+    }
+    let vantage = state
+        .live
+        .lock()
+        .expect("live state poisoned")
+        .vantage()
+        .to_string();
+    let started = crate::capacity::spawn(
+        &host,
+        &vantage,
+        state.writer.clone(),
+        state.events.clone(),
+        Arc::clone(&state.ad_hoc),
+    );
+    match started {
+        Ok(()) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            format!("{{\"seconds\":{}}}", crate::capacity::TOTAL.as_secs()),
+        )
+            .into_response(),
+        Err(error) => {
+            state
+                .ad_hoc
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            (StatusCode::INTERNAL_SERVER_ERROR, error).into_response()
+        }
+    }
+}
+
+/// Past capacity tests of this vantage, oldest first.
+async fn api_capacity_history(State(state): State<AppState>) -> Response {
+    let vantage = state
+        .live
+        .lock()
+        .expect("live state poisoned")
+        .vantage()
+        .to_string();
+    let store = state.read.lock().expect("read store poisoned");
+    match store.recent_capacity(&vantage, 200) {
+        Ok(runs) => (
+            [(header::CONTENT_TYPE, "application/json")],
+            [(header::CACHE_CONTROL, "no-store")],
+            serde_json::json!({ "runs": runs }).to_string(),
+        )
+            .into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
 struct IngestBody {
     vantage: String,
     rounds: Vec<IngestRound>,
@@ -661,6 +766,7 @@ mod tests {
             read: Arc::new(Mutex::new(crate::store::Store::open_in_memory().unwrap())),
             geo: Arc::new((PathBuf::new(), PathBuf::new())),
             ad_hoc: Arc::new(AtomicUsize::new(0)),
+            writer: std::sync::mpsc::sync_channel(64).0,
         };
         let router = router(state.clone());
         (state, router)
@@ -849,9 +955,8 @@ mod tests {
 
     #[tokio::test]
     async fn api_probe_refuses_with_429_when_the_limit_is_reached() {
-        use std::sync::atomic::Ordering;
         let (state, router) = state();
-        state.ad_hoc.store(2, Ordering::Relaxed);
+        state.ad_hoc.store(2, std::sync::atomic::Ordering::Relaxed);
         let response = router
             .oneshot(
                 Request::builder()
@@ -1306,5 +1411,52 @@ mod tests {
         assert_eq!(content_type("assets/index.css"), "text/css; charset=utf-8");
         assert_eq!(content_type("favicon.svg"), "image/svg+xml");
         assert_eq!(content_type("no-extension"), "application/octet-stream");
+    }
+
+    /// The capacity endpoint validates its host before starting a run that
+    /// would saturate the line, and the history endpoint starts empty.
+    #[tokio::test]
+    async fn api_capacity_validates_the_host_and_serves_history() {
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/capacity")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"host":"  "}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        // no host and nothing configured to default to
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/capacity")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/capacity")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], br#"{"runs":[]}"#);
     }
 }
