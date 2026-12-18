@@ -35,6 +35,8 @@ pub struct AppState {
     pub read: Arc<Mutex<crate::store::Store>>,
     pub geo: Arc<(PathBuf, PathBuf)>,
     pub ad_hoc: Arc<AtomicUsize>,
+    /// Set while a capacity test runs: the line can only be loaded by one.
+    pub capacity_running: Arc<std::sync::atomic::AtomicBool>,
     /// The writer thread's channel: capacity tests tell it to hold its
     /// analysis while the line is loaded, and hand it their result.
     pub writer: std::sync::mpsc::SyncSender<crate::serve::WriterMsg>,
@@ -386,7 +388,7 @@ struct CapacityRequest {
 }
 
 /// Start a line capacity test. It saturates the line for about half a
-/// minute, so one runs at a time, under the same guard as ad-hoc probes.
+/// minute, so only one runs at a time.
 /// The result arrives on the WebSocket as a `capacity` message.
 async fn api_capacity_start(
     State(state): State<AppState>,
@@ -417,15 +419,17 @@ async fn api_capacity_start(
         )
             .into_response();
     };
+    // Loading the line twice at once measures nothing, so this is a flag
+    // of its own rather than a slot shared with the ad-hoc probes.
     if state
-        .ad_hoc
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        >= crate::adhoc::MAX_CONCURRENT
+        .capacity_running
+        .swap(true, std::sync::atomic::Ordering::Relaxed)
     {
-        state
-            .ad_hoc
-            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-        return (StatusCode::TOO_MANY_REQUESTS, "too many probes running").into_response();
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "a capacity test is already running",
+        )
+            .into_response();
     }
     let vantage = state
         .live
@@ -438,7 +442,7 @@ async fn api_capacity_start(
         &vantage,
         state.writer.clone(),
         state.events.clone(),
-        Arc::clone(&state.ad_hoc),
+        Arc::clone(&state.capacity_running),
     );
     match started {
         Ok(()) => (
@@ -449,8 +453,8 @@ async fn api_capacity_start(
             .into_response(),
         Err(error) => {
             state
-                .ad_hoc
-                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                .capacity_running
+                .store(false, std::sync::atomic::Ordering::Relaxed);
             (StatusCode::INTERNAL_SERVER_ERROR, error).into_response()
         }
     }
@@ -771,6 +775,7 @@ mod tests {
             read: Arc::new(Mutex::new(crate::store::Store::open_in_memory().unwrap())),
             geo: Arc::new((PathBuf::new(), PathBuf::new())),
             ad_hoc: Arc::new(AtomicUsize::new(0)),
+            capacity_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             writer: std::sync::mpsc::sync_channel(64).0,
         };
         let router = router(state.clone());
@@ -1494,5 +1499,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "then the body");
+    }
+
+    /// The line is loaded by one test at a time; a second request is told
+    /// to wait instead of doubling the load.
+    #[tokio::test]
+    async fn api_capacity_refuses_a_second_run_while_one_is_measuring() {
+        let (state, router) = state();
+        state
+            .capacity_running
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/capacity")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"host":"1.1.1.1"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 }

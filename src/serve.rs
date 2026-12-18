@@ -251,6 +251,7 @@ fn spawn_web(
         read,
         geo,
         ad_hoc: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        capacity_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         writer,
     });
     let server = runtime.spawn(async move {

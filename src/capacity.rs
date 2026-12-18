@@ -10,7 +10,6 @@
 //! runs, so it only ever runs on request, one at a time.
 
 use std::io::{self, Read};
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -133,13 +132,14 @@ fn phase_rtt(
 /// Run the measurement on its own thread. The writer is told to hold its
 /// analysis while the line is loaded, then stores the result, which is
 /// published from there like every stored round. A run that could not
-/// measure is published as an error. `guard` counts the run like a probe.
+/// measure is published as an error. `running` is the one-at-a-time flag
+/// of the caller; it is cleared when the run ends.
 pub fn spawn(
     host: &str,
     vantage: &str,
     writer: std::sync::mpsc::SyncSender<crate::serve::WriterMsg>,
     bus: tokio::sync::broadcast::Sender<String>,
-    guard: Arc<AtomicUsize>,
+    running: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let (host, vantage) = (host.to_string(), vantage.to_string());
     thread::Builder::new()
@@ -169,7 +169,7 @@ pub fn spawn(
             {
                 let _ = bus.send(json);
             }
-            guard.fetch_sub(1, Ordering::Relaxed);
+            running.store(false, Ordering::Relaxed);
         })
         .map_err(|err| err.to_string())?;
     Ok(())
