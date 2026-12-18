@@ -499,11 +499,16 @@ struct IngestRound {
 async fn api_ingest(
     State(state): State<IngestState>,
     headers: axum::http::HeaderMap,
-    Json(body): Json<IngestBody>,
+    body: axum::body::Bytes,
 ) -> Response {
+    // The token is checked before anything is parsed, so a caller without
+    // it learns nothing about what a valid body looks like.
     if !bearer_matches(&headers, &state.token) {
         return (StatusCode::UNAUTHORIZED, "bad token").into_response();
     }
+    let Ok(body) = serde_json::from_slice::<IngestBody>(&body) else {
+        return (StatusCode::BAD_REQUEST, "malformed body").into_response();
+    };
     let vantage = body.vantage.trim();
     if vantage.is_empty() || vantage.contains('|') || vantage.len() > 63 {
         return (StatusCode::BAD_REQUEST, "invalid vantage").into_response();
@@ -1458,5 +1463,36 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(&body[..], br#"{"runs":[]}"#);
+    }
+
+    /// A caller without the token is refused before its body is looked at.
+    #[tokio::test]
+    async fn api_ingest_checks_the_token_before_parsing_the_body() {
+        let (router, _rx) = receiving("secret");
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ingest")
+                    .body(Body::from("not json at all"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ingest")
+                    .header("authorization", "Bearer secret")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "then the body");
     }
 }
