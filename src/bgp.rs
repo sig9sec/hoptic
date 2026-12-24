@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::mpsc::SyncSender;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -13,7 +14,7 @@ use serde::Deserialize;
 use tokio::sync::broadcast;
 
 use crate::analyze::{NewEvent, Severity};
-use crate::live::split_identity;
+use crate::live::{LiveState, split_identity};
 
 /// How far around a route change RIS updates are counted, each way.
 const WINDOW_MS: i64 = 15 * 60 * 1000;
@@ -35,6 +36,7 @@ pub struct BgpConfig {
 pub fn spawn(
     config: BgpConfig,
     events: broadcast::Sender<String>,
+    live: Arc<Mutex<LiveState>>,
     writer: SyncSender<crate::serve::WriterMsg>,
 ) {
     if !config.enabled {
@@ -43,14 +45,18 @@ pub fn spawn(
     let mut bus = events.subscribe();
     match thread::Builder::new()
         .name("hoptic-bgp".to_string())
-        .spawn(move || run(&mut bus, &writer))
+        .spawn(move || run(&mut bus, &live, &writer))
     {
         Ok(_) => tracing::info!("BGP context for route changes is on (RIPE RIS)"),
         Err(err) => tracing::error!("could not start the BGP context thread: {err}"),
     }
 }
 
-fn run(bus: &mut broadcast::Receiver<String>, writer: &SyncSender<crate::serve::WriterMsg>) {
+fn run(
+    bus: &mut broadcast::Receiver<String>,
+    live: &Mutex<LiveState>,
+    writer: &SyncSender<crate::serve::WriterMsg>,
+) {
     let mut last_lookup: HashMap<String, i64> = HashMap::new();
     let mut logged = None::<String>;
     loop {
@@ -79,14 +85,15 @@ fn run(bus: &mut broadcast::Receiver<String>, writer: &SyncSender<crate::serve::
         let Some((_, host, protocol, port, family)) = split_identity(&target_id) else {
             continue;
         };
-        let Ok(family) = family.parse() else {
-            continue;
-        };
-        // The address the probes used is the name's address; resolving it
-        // again is the same lookup the probe thread makes.
-        let addr = match crate::resolve::resolve(&host, family) {
-            Ok(addr) => addr.to_string(),
-            Err(_) => continue,
+        // The address the probes actually used, from the latest round. A
+        // name can have several, and resolving it again may pick another.
+        let addr = match live
+            .lock()
+            .ok()
+            .and_then(|live| live.probed_addr(&target_id))
+        {
+            Some(addr) => addr,
+            None => continue,
         };
         match lookup(&addr, event.at_ms) {
             Ok(event) => {
@@ -95,7 +102,7 @@ fn run(bus: &mut broadcast::Receiver<String>, writer: &SyncSender<crate::serve::
                     host,
                     protocol,
                     port,
-                    family: family.to_string(),
+                    family,
                     event,
                 });
             }
@@ -412,5 +419,51 @@ mod tests {
         let event = lookup("1.1.1.1", crate::live::now_ms()).expect("RIPEstat answers");
         assert_eq!(event.kind, "bgp_context");
         assert!(event.message.contains("1.1.1."), "{}", event.message);
+    }
+
+    /// The thread end to end against the real RIPEstat: a route change on
+    /// the bus comes back as a finding for the writer, and other traffic
+    /// on the bus is ignored. Run by hand.
+    #[test]
+    #[ignore = "talks to RIPEstat"]
+    fn the_thread_answers_a_route_change() {
+        let (events, _) = broadcast::channel(16);
+        let (tx, rx) = std::sync::mpsc::sync_channel(4);
+        let live = Arc::new(Mutex::new(LiveState::new("desk")));
+        {
+            let mut state = live.lock().unwrap();
+            let mut info =
+                crate::live::TargetInfo::remote("desk", "one.one.one.one", "icmp", 0, "auto");
+            info.probed_addr = Some("1.1.1.1".to_string());
+            state.set_targets(vec![info]);
+        }
+        spawn(BgpConfig { enabled: true }, events.clone(), live, tx);
+        let change = serde_json::json!({
+            "type": "event",
+            "event": {
+                "id": 1,
+                "at_ms": crate::live::now_ms(),
+                "severity": "warning",
+                "kind": "route_change_ip",
+                "message": "the path changed",
+                "target_id": "desk|one.one.one.one|icmp|0|auto",
+            }
+        })
+        .to_string();
+        let _ = events.send(r#"{"type":"round"}"#.to_string());
+        let _ = events.send(change);
+        let found = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the finding reaches the writer");
+        let crate::serve::WriterMsg::Bgp { host, event, .. } = found else {
+            panic!("not a BGP finding: {found:?}");
+        };
+        assert_eq!(host, "one.one.one.one");
+        assert_eq!(event.kind, "bgp_context");
+        assert!(
+            event.message.contains("1.1.1.0/24"),
+            "the prefix of the address the probes used: {}",
+            event.message
+        );
     }
 }

@@ -141,7 +141,12 @@ pub fn run(config_path: &Path) -> anyhow::Result<()> {
     let read_store = Store::open_readonly(&config.db_path())
         .context("open the database read-only for the web layer")?;
     let (writer_tx, writer_rx) = mpsc::sync_channel(64);
-    crate::bgp::spawn(config.bgp, events.clone(), writer_tx.clone());
+    crate::bgp::spawn(
+        config.bgp,
+        events.clone(),
+        Arc::clone(&live),
+        writer_tx.clone(),
+    );
     let server = spawn_web(
         &config.web.listen,
         Arc::clone(&live),
@@ -1711,5 +1716,45 @@ mod tests {
         assert!(pushed.contains(r#""type":"capacity""#), "{pushed}");
         assert!(pushed.contains(r#""download_bps":1000000"#), "{pushed}");
         assert_eq!(store.recent_capacity(VANTAGE, 5).unwrap().len(), 1);
+    }
+
+    /// A BGP finding is stored and published like any other event.
+    #[test]
+    fn writer_stores_and_publishes_a_bgp_finding() {
+        let mut store = Store::open_in_memory().unwrap();
+        let mut enricher = Enricher::empty();
+        let mut analyzer = Analyzer::new(3);
+        let live = Arc::new(Mutex::new(LiveState::new(VANTAGE)));
+        let (events, mut rx) = broadcast::channel::<String>(4);
+        apply_writer_msg(
+            &mut store,
+            &mut enricher,
+            &mut analyzer,
+            &live,
+            &events,
+            &None,
+            VANTAGE,
+            &None,
+            WriterMsg::Bgp {
+                host: "1.1.1.1".to_string(),
+                protocol: "icmp".to_string(),
+                port: 0,
+                family: "auto".to_string(),
+                event: crate::analyze::NewEvent {
+                    severity: crate::analyze::Severity::Info,
+                    kind: "bgp_context",
+                    message: "BGP: RIS saw no update for 1.1.1.0/24".to_string(),
+                    detail: None,
+                },
+            },
+        );
+        let pushed = rx.try_recv().expect("the finding is published");
+        assert!(pushed.contains(r#""kind":"bgp_context""#), "{pushed}");
+        let stored = store.recent_events(10).unwrap();
+        assert_eq!(stored[0].kind, "bgp_context");
+        assert_eq!(
+            stored[0].target_id.as_deref(),
+            Some(crate::live::identity(VANTAGE, "1.1.1.1", "icmp", 0, "auto").as_str())
+        );
     }
 }

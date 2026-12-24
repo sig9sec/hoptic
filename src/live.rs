@@ -326,6 +326,16 @@ impl LiveState {
         &self.local_vantage
     }
 
+    /// The address the target's latest round probed, if any.
+    pub fn probed_addr(&self, target_id: &str) -> Option<String> {
+        self.targets
+            .iter()
+            .find(|target| target.info.id == target_id)?
+            .info
+            .probed_addr
+            .clone()
+    }
+
     /// The host of the first target this vantage measures itself.
     pub fn first_local_host(&self) -> Option<String> {
         self.targets
