@@ -69,7 +69,10 @@ recent past.
   is a sign of that, not a measurement error.
 - One probe per TTL per round. trippy has no "N probes per hop" knob, so a
   round is the sample. There is no separate probe-count setting.
-- Each tracer gets its own ICMP identifier and sequence window. Linux hands
+- Each tracer gets its own ICMP identifier and sequence window, from a
+  counter seeded per process with the process id and the clock: two hoptic
+  processes on one machine (a daemon and `hoptic trace`) would otherwise
+  start at the same identifier and accept each other's replies. Linux hands
   every ICMP reply to every raw socket, and trippy's default identifier is 0,
   which means "accept any". Concurrent ICMP traces with that default accept
   each other's replies.

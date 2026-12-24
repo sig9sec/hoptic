@@ -8,8 +8,9 @@
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::str::FromStr;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use trippy_core::{
     Builder, CompletionReason, MultipathStrategy, Port, PortDirection, ProbeStatus,
@@ -216,9 +217,14 @@ const MAX_INITIAL_SEQUENCE: u16 = u16::MAX - (SEQUENCE_WINDOW * 2);
 /// A non-zero ICMP identifier and a sequence window that does not overlap
 /// another live tracer. Identifier 0 is trippy's "accept any" value.
 fn next_probe_identity() -> (u16, u16) {
-    static NEXT: AtomicU16 = AtomicU16::new(1);
+    // Seeded per process. A counter starting at 1 in every process gives
+    // two hoptic processes on one machine (a daemon and `hoptic trace`)
+    // the same identifiers and sequence windows, so they accept each
+    // other's replies.
+    static NEXT: OnceLock<AtomicU16> = OnceLock::new();
+    let next = NEXT.get_or_init(|| AtomicU16::new(seed()));
     let id = loop {
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let id = next.fetch_add(1, Ordering::Relaxed);
         if id != 0 {
             break id;
         }
@@ -228,6 +234,24 @@ fn next_probe_identity() -> (u16, u16) {
     let initial = window * u32::from(SEQUENCE_WINDOW) + 1;
     let initial = u16::try_from(initial).unwrap_or(1);
     (id, initial)
+}
+
+/// Where this process's identifiers start: its id and the clock, mixed.
+fn seed() -> u16 {
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos() as u64);
+    mix(u64::from(std::process::id()), nanos)
+}
+
+/// splitmix64's finalizer over `a ^ b`: outputs that look unrelated for
+/// inputs that are close together.
+fn mix(a: u64, b: u64) -> u16 {
+    let mut mixed = a ^ b;
+    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    mixed ^= mixed >> 31;
+    mixed as u16
 }
 
 fn reply_kind(icmp: trippy_core::IcmpPacketType) -> ReplyKind {
@@ -531,5 +555,21 @@ mod tests {
         assert!(!ends_path(ReplyKind::TimeExceeded, other, TARGET));
         assert!(ends_path(ReplyKind::Unreachable, TARGET, TARGET));
         assert!(!ends_path(ReplyKind::Unreachable, other, TARGET));
+    }
+
+    /// Identifiers start from a per-process seed, so two hoptic processes
+    /// on one machine do not hand their tracers the same identifiers.
+    #[test]
+    fn the_seed_depends_on_the_process_and_the_clock() {
+        assert_ne!(mix(42, 1_000), mix(43, 1_000), "another process");
+        assert_ne!(mix(42, 1_000), mix(42, 2_000), "another moment");
+        // neighbouring seeds spread over the identifier space instead of
+        // running in lockstep with each other
+        let seeds: Vec<u16> = (0..64).map(|pid| mix(pid, 7)).collect();
+        let distinct = seeds.iter().collect::<std::collections::HashSet<_>>().len();
+        assert!(
+            distinct > 32,
+            "only {distinct} distinct seeds among 64: {seeds:?}"
+        );
     }
 }
